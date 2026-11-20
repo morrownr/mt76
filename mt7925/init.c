@@ -326,6 +326,7 @@ int mt7925_register_device(struct mt792x_dev *dev)
 	skb_queue_head_init(&dev->coredump.msg_list);
 
 	INIT_WORK(&dev->reset_work, mt7925_mac_reset_work);
+	wiphy_work_init(&dev->reset_vif_work, mt7925_mac_reset_vif_work);
 	INIT_WORK(&dev->init_work, mt7925_init_work);
 /* compat: the cfg80211 NAN API arrived in kernel 7.2 */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
