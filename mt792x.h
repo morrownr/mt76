@@ -154,6 +154,7 @@ struct mt792x_sta {
 	u16 valid_links;
 	u8 deflink_id;
 	u8 seclink_id;
+	bool deflink_idx_kept;
 
 /* compat: the cfg80211 NAN API arrived in kernel 7.2 */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
