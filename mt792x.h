@@ -125,8 +125,6 @@ struct mt792x_link_sta {
 	struct mt76_connac_sta_key_conf bip;
 
 	struct mt792x_sta *sta;
-
-	struct ieee80211_link_sta *pri_link;
 };
 
 /* compat: the cfg80211 NAN API arrived in kernel 7.2 */
@@ -155,6 +153,7 @@ struct mt792x_sta {
 
 	u16 valid_links;
 	u8 deflink_id;
+	u8 seclink_id;
 
 /* compat: the cfg80211 NAN API arrived in kernel 7.2 */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
