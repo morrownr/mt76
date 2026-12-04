@@ -22,6 +22,8 @@ lucid_duck@justthetip.ca
 https://github.com/Lucid-Duck
 ```
 
+**[Support volunteer driver development](https://ko-fi.com/usbwifi)** with ongoing patches and triage. Good work is taken to the Linux kernel for inclusion. This site accounts for a lot of the dramatic improvement of Linux USB WiFi drivers over the last few years. This site is run by volunteers, for free, and we're grateful for any support.
+
 ## Quick Start
 
 ```sh
