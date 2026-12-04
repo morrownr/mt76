@@ -439,6 +439,8 @@ static int mt7921_pci_probe(struct pci_dev *pdev,
 	if (of_property_read_bool(dev->mt76.dev->of_node, "wakeup-source"))
 		device_init_wakeup(dev->mt76.dev, true);
 
+	pci_d3cold_disable(pdev);
+
 	return 0;
 
 err_free_irq:
