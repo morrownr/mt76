@@ -267,4 +267,8 @@ WIFI File: lib/firmware/mediatek/mt7928/WIFI_MT7935_PHY_RAM_CODE_1_1.bin
 WIFI File: lib/firmware/mediatek/mt7928/WIFI_RAM_CODE_MT7935_1_1.bin
 ```
 
+```
+BT File: lib/firmware/mediatek/mt7928/BT_RAM_CODE_MT7935_1_1_hdr.bin
+```
+
 -----
