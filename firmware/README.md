@@ -251,3 +251,24 @@ BT File: lib/firmware/mediatek/mt7927/BT_RAM_CODE_MT6639_2_1_hdr.bin
 ```
 
 -----
+
+MT7928 802.11a/b/g/n/ac/ax/be PCIe Chip (7.3+)
+
+Status: firmware included
+
+Available in Linux firmware repository since: 2026-12-07
+
+Binary firmware for MT7928 wireless devices
+
+```
+WIFI File: lib/firmware/mediatek/mt7928/CBMCU_CODE_MT7935_1_1.bin
+WIFI File: lib/firmware/mediatek/mt7928/WIFI_MT7935_PATCH_MCU_1_1_hdr.bin
+WIFI File: lib/firmware/mediatek/mt7928/WIFI_MT7935_PHY_RAM_CODE_1_1.bin
+WIFI File: lib/firmware/mediatek/mt7928/WIFI_RAM_CODE_MT7935_1_1.bin
+```
+
+```
+BT File: lib/firmware/mediatek/mt7928/BT_RAM_CODE_MT7935_1_1_hdr.bin
+```
+
+-----
