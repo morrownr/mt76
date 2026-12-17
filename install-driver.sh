@@ -282,7 +282,54 @@ fi
 if [ "${FOUND_HW}" -eq 0 ]; then
 	printf '    %s(none detected -- modules will still be installed)%s\n' "${DIM}" "${NC}"
 fi
+
+MT7927_PRESENT=0
+if MT7927_BUS=$(sh "${DRV_DIR}/mt7925/mlo/mt7927-detect.sh" "${KVER}"); then
+	MT7927_PRESENT=1
+	echo
+	printf '  %sMT7927 detected (%s).%s The multi-link steering and its helper\n' "${BOLD}" "${MT7927_BUS}" "${NC}"
+	echo "    apply to the MT7927 only, not to other mt76 devices."
+fi
+
+MTK_VID=$(sed -n 's/^#define[[:space:]]*PCI_VENDOR_ID_MEDIATEK[[:space:]]*\(0x[0-9a-fA-F]*\).*/\1/p' \
+	"/lib/modules/${KVER}/source/include/linux/pci_ids.h" \
+	"/lib/modules/${KVER}/build/include/linux/pci_ids.h" 2>/dev/null | head -n1)
+REGDB_IDS=$(grep -l 'mt792x_regd_own_init(' "${DRV_DIR}"/*/mcu.c 2>/dev/null |
+	while IFS= read -r src; do
+		cat "${src%/*}/pci.c" "${src%/*}/usb.c" 2>/dev/null
+	done |
+	sed "s/PCI_VENDOR_ID_MEDIATEK/${MTK_VID}/" |
+	sed -n 's/.*[A-Z]_DEVICE[A-Z_]*(0x\([0-9a-fA-F]\{4\}\), *0x\([0-9a-fA-F]\{4\}\).*/\1:\2/p' |
+	tr 'A-F' 'a-f' | sort -u)
+REGDB_HW=""
+if [ -n "${REGDB_IDS}" ]; then
+	REGDB_HW=$( {
+		lspci -n 2>/dev/null
+		lsusb 2>/dev/null
+	} | grep -iwF "${REGDB_IDS}")
+fi
+if [ -n "${REGDB_HW}" ]; then
+	echo
+	printf '  %sRegulatory table:%s this driver supplies its own for 6 GHz adapters.\n' "${BOLD}" "${NC}"
+	echo "    It applies to the adapter above if it has 6 GHz, instead of the system's table."
+	echo "    After the reboot, set your country:  sudo iw reg set XX"
+	echo "    6 GHz stays disabled until a country is known."
+	echo "    To use the system's table: set own_regdb=N in /etc/modprobe.d/${OPTIONS_FILE}"
+fi
 printf '  %s----------------------------------------------------------------%s\n' "${BOLD}" "${NC}"
+
+# MT7927 multi-link operation: remember what is installed now, so the
+# verification step can show what changed.
+if [ "${MT7927_PRESENT}" -eq 1 ]; then
+	MLO_BEFORE_MOD=$(modinfo -n mt7925_common_git 2>/dev/null)
+	if [ -n "${MLO_BEFORE_MOD}" ] && [ -f "${MLO_BEFORE_MOD}" ]; then
+		MLO_BEFORE_MOD="${MLO_BEFORE_MOD} ($(date -r "${MLO_BEFORE_MOD}" '+%Y-%m-%d %H:%M'))"
+	else
+		MLO_BEFORE_MOD="not installed"
+	fi
+	MLO_BEFORE_WPA=$(wpa_supplicant -v 2>/dev/null | sed -n '1s/^wpa_supplicant //p')
+	[ -n "${MLO_BEFORE_WPA}" ] || MLO_BEFORE_WPA="not found"
+fi
 
 
 # ===== STEP 1: Prerequisites =============================================
@@ -344,6 +391,16 @@ if [ ! -d "/lib/modules/${KVER}/build" ]; then
 	exit 1
 fi
 printf '%s  Kernel headers present.%s\n' "${GREEN}" "${NC}"
+
+# An MT7927 needs the kernel version the Makefile names (MLO_MIN_KERNEL). Stop here, before anything is
+# removed or built, when this kernel is older. Any other adapter is unaffected.
+if [ "${MT7927_PRESENT}" -eq 1 ]; then
+	if ! KERNEL_MSG=$(make --no-print-directory check_kernel KVER="${KVER}" 2>&1); then
+		printf '%s%s%s\n' "${RED}" "$(printf '%s\n' "${KERNEL_MSG}" | grep -v '^make')" "${NC}"
+		exit 1
+	fi
+	printf '%s  Kernel %s is new enough for the MT7927.%s\n' "${GREEN}" "${KVER}" "${NC}"
+fi
 
 
 # ===== STEP 2: Clean previous installation ===============================
@@ -556,6 +613,20 @@ else
 	VERIFY_OK=0
 fi
 
+# MT7927 multi-link operation: what it was, what the goal is, what is in place
+if [ "${MT7927_PRESENT}" -eq 1 ]; then
+	printf '\n  %sMT7927 multi-link operation (MLO)%s\n' "${BOLD}" "${NC}"
+	printf '    Before:  driver %s\n' "${MLO_BEFORE_MOD}"
+	printf '             wpa_supplicant %s\n' "${MLO_BEFORE_WPA}"
+	printf '    Goal:    associate over two links at once (2.4 GHz with 5 or\n'
+	printf '             6 GHz), fall back to one link, and still connect\n'
+	printf '             normally to access points without MLO\n'
+	printf '    Now:     driver %s\n' "$(modinfo -n mt7925_common_git 2>/dev/null || echo 'not resolvable before reboot')"
+	make --no-print-directory check_deps KVER="${KVER}" 2>/dev/null | sed '1d'
+	printf '    %sMLO needs a supplicant built with MLO; without one the\n' "${DIM}"
+	printf '    adapter connects with a single link.%s\n' "${NC}"
+fi
+
 if [ "${VERIFY_OK}" -eq 1 ]; then
 	printf '  %sAll checks passed.%s\n' "${GREEN}" "${NC}"
 else
@@ -631,6 +702,82 @@ if [ $SIGNED -eq 1 ]; then
 	printf '  password was asked for above, the MOK manager appears on the next boot:\n'
 	printf '  pick Enroll MOK, Continue, Yes, and enter that password. The driver\n'
 	printf '  loads after that.\n\n'
+fi
+
+# MT7927 only: bring what multi-link operation depends on up to date. Other
+# adapters never reach this block.
+if [ "${MT7927_PRESENT}" -eq 1 ]; then
+	printf '  %sMT7927 (%s) dependencies%s\n' "${BOLD}" "${MT7927_BUS}" "${NC}"
+
+	# firmware: step 4 installs it; repeat only if it is missing
+	if ! ls /lib/firmware/mediatek/mt7927/WIFI_RAM_CODE_MT6639_2_1.bin* >/dev/null 2>&1 \
+		&& [ -d "${DRV_DIR}/firmware/mt7927" ]; then
+		install -dm 755 /lib/firmware/mediatek/mt7927
+		install -m 644 "${DRV_DIR}"/firmware/mt7927/*.bin /lib/firmware/mediatek/mt7927/
+		printf '    firmware: %sinstalled mt7927 firmware%s\n' "${GREEN}" "${NC}"
+	else
+		printf '    firmware: present\n'
+	fi
+
+	# steering helper and udev rule: installed on every run, so they never lag
+	# behind the driver
+	if make --no-print-directory install_mlo_helper >/dev/null 2>&1; then
+		printf '    steering helper: %sinstalled (mt7927-mlo-skip-band + udev rule)%s\n' "${GREEN}" "${NC}"
+	else
+		printf '    steering helper: %snot installed (make install_mlo_helper failed)%s\n' "${YELLOW}" "${NC}"
+	fi
+
+	if ! make --no-print-directory install_mac80211 KVER="${KVER}"; then
+		printf '    %sWithout the mac80211 patch the steering cannot keep the link addresses across a switch, and it will not work.%s\n' \
+			"${YELLOW}" "${NC}"
+	fi
+
+	# supplicant: MLO needs 2.11 or newer built with MLO
+	WPA_OK=0
+	WPA_NOW=$(wpa_supplicant -v 2>/dev/null | sed -n '1s/^wpa_supplicant v\([0-9]*\.[0-9]*\).*/\1/p')
+	if [ -n "${WPA_NOW}" ] && [ "$(printf '2.11\n%s\n' "${WPA_NOW}" | sort -V | head -n1)" = "2.11" ]; then
+		WPA_OK=1
+		printf '    wpa_supplicant: %s (ok)\n' "${WPA_NOW}"
+	else
+		printf '    wpa_supplicant: %s%s%s, MLO needs 2.11 or newer built with MLO\n' \
+			"${YELLOW}" "${WPA_NOW:-not found}" "${NC}"
+		WPA_PKG=""
+		if command -v apt-cache >/dev/null 2>&1; then
+			WPA_PKG="wpasupplicant"
+			WPA_CAND=$(apt-cache policy wpasupplicant 2>/dev/null | sed -n 's/^ *Candidate: *\([0-9]*:\)\{0,1\}\([0-9]*\.[0-9]*\).*/\2/p')
+		elif command -v dnf >/dev/null 2>&1; then
+			WPA_PKG="wpa_supplicant"
+			WPA_CAND=$(dnf -q list --available wpa_supplicant 2>/dev/null | awk '/wpa_supplicant/ {print $2}' | sed 's/^\([0-9]*\.[0-9]*\).*/\1/' | tail -1)
+		fi
+		if [ -n "${WPA_PKG}" ] && [ -n "${WPA_CAND:-}" ] \
+			&& [ "$(printf '2.11\n%s\n' "${WPA_CAND}" | sort -V | head -n1)" = "2.11" ]; then
+			printf '    your distribution offers %s %s.\n' "${WPA_PKG}" "${WPA_CAND}"
+			if [ $NO_PROMPT -ne 1 ]; then
+				printf '    Install it now? A package may not be built with MLO. [y/N] '
+				read -r yn
+				case "$yn" in
+					[yY])
+						if command -v apt-get >/dev/null 2>&1; then
+							apt-get install -y "${WPA_PKG}"
+						else
+							dnf install -y "${WPA_PKG}"
+						fi
+						;;
+				esac
+			fi
+		else
+			printf '    %sNo newer package found; build a recent hostap with MLO enabled.%s\n' "${DIM}" "${NC}"
+		fi
+	fi
+
+	# the adapter must not be soft-blocked after the new modules load
+	if command -v rfkill >/dev/null 2>&1; then
+		rfkill unblock wlan
+	fi
+	if [ "${WPA_OK}" -ne 1 ]; then
+		printf '    %sUntil a supplicant with MLO is in use, the adapter connects with a single link.%s\n' "${DIM}" "${NC}"
+	fi
+	printf '\n'
 fi
 
 # if NoPrompt is not used, ask user about rebooting

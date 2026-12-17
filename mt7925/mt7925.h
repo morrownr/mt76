@@ -78,6 +78,7 @@ enum mt7925_roc_req {
 	MT7925_ROC_REQ_JOIN,
 	MT7925_ROC_REQ_ROC,
 	MT7925_ROC_REQ_OFFCHNL_TX = 2,
+	MT7925_ROC_REQ_SUB_LINK = 2,
 	MT7925_ROC_REQ_GO_START_BSS = 3,
 	MT7925_ROC_REQ_DFS_CAC = 4,
 	MT7925_ROC_REQ_MLSR_AG = 10,
@@ -449,4 +450,23 @@ int mt7925_testmode_dump(struct ieee80211_hw *hw, struct sk_buff *msg,
 			 struct netlink_callback *cb, void *data, int len);
 
 int mt7925_mcu_set_rssimonitor(struct mt792x_dev *dev, struct ieee80211_vif *vif);
+
+/* MLO subsystem declarations */
+#include "mlo/decls.h"
+
+/* compat: the cfg80211 NAN API arrived in kernel 7.2 */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
+void mt7925_nan_sta_wcids_init(struct mt792x_sta *msta);
+#endif
+void mt7925_mac_sta_deflink_move(struct ieee80211_sta *sta, unsigned long links);
+void
+mt7925_vif_link_remove(struct mt792x_dev *dev, struct mt792x_vif *mvif,
+		       unsigned int link_id, struct ieee80211_bss_conf *link_conf,
+		       struct mt792x_bss_conf *mconf,
+		       struct mt792x_link_sta *mlink, bool bss_remove);
+void
+mt7925_mac_sta_links_set_keys(struct ieee80211_hw *hw,
+			      struct ieee80211_vif *vif,
+			      struct ieee80211_sta *sta, unsigned long links);
+
 #endif
