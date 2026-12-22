@@ -1154,6 +1154,8 @@ int mt792x_init_wiphy(struct ieee80211_hw *hw)
 /* compat: IEEE80211_HW_NO_VIRTUAL_MONITOR added to mac80211 in kernel 6.13 */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 13, 0)
 	ieee80211_hw_set(hw, NO_VIRTUAL_MONITOR);
+#else
+	ieee80211_hw_set(hw, WANT_MONITOR_VIF);
 #endif
 	ieee80211_hw_set(hw, SUPPORTS_PS);
 	ieee80211_hw_set(hw, SUPPORTS_DYNAMIC_PS);
