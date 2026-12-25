@@ -1499,7 +1499,10 @@ mt7921_add_chanctx(struct ieee80211_hw *hw,
 {
 	struct mt792x_dev *dev = mt792x_hw_dev(hw);
 
+	mutex_lock(&dev->mt76.mutex);
 	dev->new_ctx = ctx;
+	mutex_unlock(&dev->mt76.mutex);
+
 	return 0;
 }
 
@@ -1509,8 +1512,10 @@ mt7921_remove_chanctx(struct ieee80211_hw *hw,
 {
 	struct mt792x_dev *dev = mt792x_hw_dev(hw);
 
+	mutex_lock(&dev->mt76.mutex);
 	if (dev->new_ctx == ctx)
 		dev->new_ctx = NULL;
+	mutex_unlock(&dev->mt76.mutex);
 }
 
 /* compat: for_each_active_interface() arrived in mac80211 in kernel 7.0 */
@@ -1636,6 +1641,7 @@ static int mt7921_switch_vif_chanctx(struct ieee80211_hw *hw,
 
 void mt7921_csa_work(struct work_struct *work)
 {
+	struct ieee80211_chanctx_conf *ctx;
 	struct mt792x_vif *mvif;
 	struct mt792x_dev *dev;
 	struct ieee80211_vif *vif;
@@ -1647,8 +1653,14 @@ void mt7921_csa_work(struct work_struct *work)
 	vif = container_of((void *)mvif, struct ieee80211_vif, drv_priv);
 
 	mt792x_mutex_acquire(dev);
+	ctx = dev->new_ctx;
+	if (!ctx) {
+		mt792x_mutex_release(dev);
+		return;
+	}
+
 	ret = mt76_connac_mcu_uni_set_chctx(mvif->phy->mt76, &mvif->bss_conf.mt76,
-					    dev->new_ctx);
+					    ctx);
 	mt792x_mutex_release(dev);
 
 	ieee80211_chswitch_done(vif, !ret, 0);
