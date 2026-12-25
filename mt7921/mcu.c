@@ -725,6 +725,12 @@ int mt7921_run_firmware(struct mt792x_dev *dev)
 	err = mt7921_load_clc(dev, mt792x_ram_name(dev));
 	if (err)
 		return err;
+
+	if (mt7921_regd_own_db(&dev->phy)) {
+		err = mt792x_regd_own_init(&dev->phy, mt7921_mcu_regd_update);
+		if (err)
+			return err;
+	}
 	set_bit(MT76_STATE_MCU_RUNNING, &dev->mphy.state);
 
 	err = mt7921_mcu_set_thermal_protect(dev);

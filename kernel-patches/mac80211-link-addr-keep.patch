@@ -1,0 +1,118 @@
+--- a/net/mac80211/ieee80211_i.h
++++ b/net/mac80211/ieee80211_i.h
+@@ -523,6 +523,12 @@
+ DECLARE_EWMA(beacon_signal, 4, 4)
+ 
+ struct ieee80211_if_managed {
++	/* link addresses are kept across associations, one per link id */
++	u8 kept_link_addr[IEEE80211_MLD_MAX_NUM_LINKS][ETH_ALEN];
++	/* the MLD address the kept link addresses belong to */
++	u8 kept_link_mld[ETH_ALEN];
++	/* jiffies the association was lost, 0 while associated */
++	unsigned long kept_link_lost;
+ 	struct timer_list timer;
+ 	struct timer_list conn_mon_timer;
+ 	struct timer_list bcn_mon_timer;
+--- a/net/mac80211/mlme.c
++++ b/net/mac80211/mlme.c
+@@ -4526,6 +4526,10 @@
+ 	if (WARN_ON(!ap_sta))
+ 		return;
+ 
++	/* start the hold of the kept link addresses */
++	if (!ifmgd->kept_link_lost)
++		ifmgd->kept_link_lost = jiffies | 1;
++
+ 	if (WARN_ON_ONCE(tx && !frame_buf))
+ 		return;
+ 
+@@ -7369,6 +7373,7 @@
+ 		event.u.mlme.status = MLME_SUCCESS;
+ 		drv_event_callback(sdata->local, sdata, &event);
+ 		sdata_info(sdata, "associated\n");
++		sdata->u.mgd.kept_link_lost = 0;
+ 
+ 		info.success = 1;
+ 	}
+@@ -9545,6 +9550,42 @@
+ 	ieee80211_recalc_smps(link->sdata, link);
+ }
+ 
++/* Kept link addresses are dropped when the station stayed disconnected this long */
++#define IEEE80211_MGD_LINK_ADDR_HOLD	(600 * HZ)
++
++static void ieee80211_mgd_link_addr_drop(struct ieee80211_sub_if_data *sdata)
++{
++	memset(sdata->u.mgd.kept_link_addr, 0, sizeof(sdata->u.mgd.kept_link_addr));
++	eth_zero_addr(sdata->u.mgd.kept_link_mld);
++	sdata->u.mgd.kept_link_lost = 0;
++}
++
++/* A station keeps the address of each link id for as long as the interface
++ * exists, so a new association (steering, reconnect) presents the same link
++ * addresses to the AP instead of a fresh random set every time.
++ */
++static void ieee80211_mgd_link_addr(struct ieee80211_sub_if_data *sdata,
++				    unsigned int link_id, u8 *addr)
++{
++	u8 *kept = sdata->u.mgd.kept_link_addr[link_id];
++
++	/* a new MLD address (e.g. a random MAC per network) starts a new table,
++	 * so link addresses never outlive the MLD address they were made for
++	 */
++	/* disconnected for too long: the old link addresses are not reused */
++	if (sdata->u.mgd.kept_link_lost &&
++	    time_after(jiffies, sdata->u.mgd.kept_link_lost + IEEE80211_MGD_LINK_ADDR_HOLD))
++		ieee80211_mgd_link_addr_drop(sdata);
++	if (!ether_addr_equal(sdata->u.mgd.kept_link_mld, sdata->vif.addr)) {
++		memset(sdata->u.mgd.kept_link_addr, 0,
++		       sizeof(sdata->u.mgd.kept_link_addr));
++		ether_addr_copy(sdata->u.mgd.kept_link_mld, sdata->vif.addr);
++	}
++	if (!is_valid_ether_addr(kept))
++		eth_random_addr(kept);
++	ether_addr_copy(addr, kept);
++}
++
+ void ieee80211_mgd_setup_link(struct ieee80211_link_data *link)
+ {
+ 	struct ieee80211_sub_if_data *sdata = link->sdata;
+@@ -9576,7 +9617,7 @@
+ 		ether_addr_copy(link->conf->addr,
+ 				sdata->u.mgd.reconf.add_links_data->link[link_id].addr);
+ 	else if (!is_valid_ether_addr(link->conf->addr))
+-		eth_random_addr(link->conf->addr);
++		ieee80211_mgd_link_addr(sdata, link_id, link->conf->addr);
+ }
+ 
+ /* scan finished notification */
+@@ -10467,7 +10508,8 @@
+ 				ether_addr_copy(assoc_data->link[i].addr,
+ 						link->conf->addr);
+ 			else
+-				eth_random_addr(assoc_data->link[i].addr);
++				ieee80211_mgd_link_addr(sdata, i,
++							assoc_data->link[i].addr);
+ 			sband = local->hw.wiphy->bands[link_cbss->channel->band];
+ 
+ 			if (match_auth && i == assoc_link_id && link)
+@@ -10822,6 +10864,9 @@
+ {
+ 	struct ieee80211_if_managed *ifmgd = &sdata->u.mgd;
+ 
++	/* Wi-Fi turned off: the kept link addresses are gone for good */
++	ieee80211_mgd_link_addr_drop(sdata);
++
+ 	/*
+ 	 * Make sure some work items will not run after this,
+ 	 * they will not do anything but might not have been
+@@ -11453,7 +11498,8 @@
+ 				goto err_free;
+ 			}
+ 
+-			eth_random_addr(data->link[link_id].addr);
++			ieee80211_mgd_link_addr(sdata, link_id,
++						data->link[link_id].addr);
+ 			data->link[link_id].conn =
+ 				ieee80211_conn_settings_unlimited;
+ 			sband =
