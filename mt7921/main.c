@@ -823,6 +823,8 @@ static void mt7921_bss_info_changed(struct ieee80211_hw *hw,
 	}
 
 	mt792x_mutex_release(dev);
+
+	mt792x_regd_own_assoc(hw, vif, changed);
 }
 
 static void

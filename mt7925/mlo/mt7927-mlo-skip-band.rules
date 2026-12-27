@@ -1,0 +1,5 @@
+# Severity skip hint from the MT7927 MLO driver: see mt7927-mlo-skip-band.sh.
+# Only the driver's own device can raise it (PCIe or USB). systemd-run keeps the timers alive after the udev worker returns.
+ACTION=="change", DRIVER=="mt7925[eu]_git", ENV{MLO_SEVERE_SKIP_HOLD_S}=="?*", RUN+="/usr/bin/systemd-run --no-block --setenv=MLO_DEVPATH=%p --setenv=MLO_SEVERE_SKIP_FREQ_LOW=%E{MLO_SEVERE_SKIP_FREQ_LOW} --setenv=MLO_SEVERE_SKIP_FREQ_HIGH=%E{MLO_SEVERE_SKIP_FREQ_HIGH} --setenv=MLO_SEVERE_SKIP_TTL_S=%E{MLO_SEVERE_SKIP_TTL_S} --setenv=MLO_SEVERE_SKIP_HOLD_S=%E{MLO_SEVERE_SKIP_HOLD_S} /usr/local/sbin/mt7927-mlo-skip-band.sh"
+# Scan request from wrapper 4: the reading of a remembered BSS is stale, ask the supplicant for one scan.
+ACTION=="change", DRIVER=="mt7925[eu]_git", ENV{MLO_SCAN_REQUEST}=="1", RUN+="/usr/bin/systemd-run --no-block --setenv=MLO_DEVPATH=%p --setenv=MLO_SCAN_REQUEST=1 /usr/local/sbin/mt7927-mlo-skip-band.sh"

@@ -476,7 +476,14 @@ struct mt76_txwi_cache {
 
 	u8 qid;
 	u8 phy_idx;
+	/* TEST-ONLY diagnostics: populated only for traced EAPOL frames. */
+	u16 mlo_diag_token;
+	u16 mlo_diag_pid;
+	bool mlo_diag_eapol;
 };
+
+/* MLO TX/RX diagnostics */
+#include "mt76_mlo_diag.h"
 
 struct mt76_rx_tid {
 	struct rcu_head rcu_head;
@@ -616,6 +623,19 @@ struct mt76_driver_ops {
 				struct ieee80211_vif *vif,
 				struct ieee80211_bss_conf *link_conf,
 				struct mt76_vif_link *mlink);
+
+	/* Optional per-device policy. Immutable driver ops keep callback lifetime
+	 * tied to device registration; no global cross-device selector exists.
+	 */
+	struct mt76_wcid *(*tx_select_wcid)(struct mt76_dev *dev,
+			struct mt76_wcid *original, struct ieee80211_sta *sta,
+			struct sk_buff *skb);
+	struct mt76_wcid *(*tx_select_link)(struct mt76_dev *dev,
+			struct ieee80211_vif *vif, struct ieee80211_sta *sta,
+			struct sk_buff *skb, struct mt76_wcid *original);
+	void (*tx_update_load)(struct mt76_dev *dev);
+	bool (*tx_preserve_addr3)(struct mt76_dev *dev,
+			struct ieee80211_vif *vif, struct sk_buff *skb);
 };
 
 struct mt76_channel_state {

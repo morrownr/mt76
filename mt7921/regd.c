@@ -6,6 +6,11 @@
 #include "regd.h"
 #include "mcu.h"
 
+static bool mt7921_own_regdb = true;
+module_param_named(own_regdb, mt7921_own_regdb, bool, 0444);
+MODULE_PARM_DESC(own_regdb,
+		 "use the driver regulatory database on 6 GHz adapters");
+
 static bool mt7921_disable_clc;
 module_param_named(disable_clc, mt7921_disable_clc, bool, 0644);
 MODULE_PARM_DESC(disable_clc, "disable CLC support");
@@ -141,6 +146,11 @@ int mt7921_mcu_regd_update(struct mt792x_dev *dev, u8 *alpha2,
 }
 EXPORT_SYMBOL_GPL(mt7921_mcu_regd_update);
 
+bool mt7921_regd_own_db(struct mt792x_phy *phy)
+{
+	return mt7921_own_regdb && phy->mt76->cap.has_6ghz;
+}
+
 void mt7921_regd_notifier(struct wiphy *wiphy,
 			  struct regulatory_request *req)
 {
@@ -148,6 +158,11 @@ void mt7921_regd_notifier(struct wiphy *wiphy,
 	struct mt792x_dev *dev = mt792x_hw_dev(hw);
 	struct mt76_connac_pm *pm = &dev->pm;
 	struct mt76_dev *mdev = &dev->mt76;
+
+	if (mt792x_regd_own_active(dev)) {
+		mt792x_regd_own_notifier(dev, req);
+		return;
+	}
 
 	if (req->initiator == NL80211_REGDOM_SET_BY_USER &&
 	    !dev->regd_user)
@@ -203,6 +218,13 @@ int mt7921_regd_change(struct mt792x_phy *phy, char *alpha2)
 	if (dev->hw_full_reset)
 		return 0;
 
+	if (mt792x_regd_own_active(dev)) {
+		if (!mt7921_regd_is_valid_alpha2(alpha2))
+			return -EINVAL;
+
+		return mt792x_regd_own_hint(dev, alpha2);
+	}
+
 	if (!mt7921_regd_is_valid_alpha2(alpha2) ||
 	    !mt7921_regd_clc_supported(dev) ||
 	    dev->regd_user)
@@ -227,6 +249,9 @@ int mt7921_regd_init(struct mt792x_phy *phy)
 	struct ieee80211_hw *hw = wiphy_to_ieee80211_hw(wiphy);
 	struct mt792x_dev *dev = mt792x_hw_dev(hw);
 	struct mt76_dev *mdev = &dev->mt76;
+
+	if (mt7921_regd_own_db(phy))
+		return 0;
 
 	if (phy->chip_cap & MT792x_CHIP_CAP_11D_EN)
 		wiphy->regulatory_flags |= REGULATORY_COUNTRY_IE_IGNORE |

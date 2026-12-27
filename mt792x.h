@@ -10,6 +10,8 @@
 #include "mt76_connac_mcu.h"
 #include "mt792x_regs.h"
 #include "mt792x_acpi_sar.h"
+#include "mt7925/mlo_roc_state.h"
+#include "mt7925/mlo_completion.h"
 
 #define MT792x_PM_TIMEOUT	(HZ / 12)
 #define MT792x_HW_SCAN_TIMEOUT	(HZ / 10)
@@ -128,6 +130,33 @@ struct mt792x_link_sta {
 	struct mt76_connac_sta_key_conf bip;
 
 	struct mt792x_sta *sta;
+
+	struct ieee80211_link_sta *pri_link;
+
+	/* MLO TX-liveness tracking for the deterministic best-link selector
+	 * (mt7925_mlo_force_bulk_wcid(), mt792x_core.c / mlo_tx_liveness.h).
+	 * Snapshot of wcid.stats seen at the last classification call, plus
+	 * when rx_packets was last observed to actually advance -- proves
+	 * whether this link is currently delivering real RX instead of
+	 * trusting RSSI alone, which cannot tell a good-signal-but-RX-dead
+	 * link from a genuinely healthy one.
+	 */
+	u32 tx_liveness_rx_seen;
+	u32 tx_liveness_tx_seen;
+	unsigned long tx_liveness_rx_progress_jiffies;
+	bool tx_liveness_rx_ever_seen;
+
+	/* MLO datapath RX evidence (mt7925/mlo_valid_rx.h): unicast data
+	 * that passed cipher/ICV/FCS/MIC checks and decrypted. Unlike
+	 * wcid.stats.rx_packets it never counts frames the stack will drop.
+	 */
+	u32 mlo_valid_rx_packets;
+	unsigned long mlo_valid_rx_jiffies;
+	/* Firmware-live link withheld only for lack of RX proof in
+	 * mlo_await_generation; late valid RX may arm its readiness.
+	 */
+	bool mlo_await_valid_rx;
+	u32 mlo_await_generation;
 };
 
 /* compat: the cfg80211 NAN API arrived in kernel 7.2 */
@@ -168,6 +197,70 @@ struct mt792x_sta {
 	struct mt76_wcid nan_rx_gtk_wcid;    /* NAN_DATA peer: RX GTK WTBL (per-peer) */
 	struct mt76_wcid nan_rx_igtk_wcid;   /* NAN peer: RX IGTK/BIGTK WTBL (per-peer) */
 #endif
+	/* Round-robin cursor for mt792x_sta_to_link()'s MLO TX link
+	 * selection: which active link this STA's next
+	 * IEEE80211_LINK_UNSPECIFIED-tagged packet should go to. Only ever
+	 * touched from that one call site.
+	 */
+	u8 mlo_tx_link_cursor;
+
+	/* TID->link pinning for the MLO bulk-TX scheduler
+	 * (mt7925_mlo_force_bulk_wcid(), mt792x_core.c). A TID's BA session
+	 * has one shared sequence-number space (mt76_txq.agg_ssn) but each
+	 * link has its own independent BA scoreboard (mt76_wcid.ampdu_state/
+	 * aggr[]); moving one TID's stream between links mid-session splits
+	 * that single sequence space across two independent scoreboards and
+	 * stalls it. So a TID is never moved mid-stream -- but the pin is not
+	 * permanent either: mlo_tid_link_ts[] below lets it expire and force
+	 * a clean re-pick (a fresh BA session on whichever link currently
+	 * scores best), so load balancing is dynamic over time instead of
+	 * "whichever link won the first packet, forever."
+	 * mlo_tid_link_valid[tid] false means "unmapped, pick one now".
+	 */
+	u8 mlo_tid_link[IEEE80211_NUM_TIDS];
+	bool mlo_tid_link_valid[IEEE80211_NUM_TIDS];
+	unsigned long mlo_tid_link_ts[IEEE80211_NUM_TIDS];
+
+	/* Restored (2026-08-23): jiffies timestamp of the last "STA_REC
+	 * published" event (mt7925_mac_link_sta_add() completing its MCU
+	 * calls) per link. 0 means never published. Used to compute
+	 * link_ready_state for MLO_TX_SELECT tracing and to gate
+	 * mt7925_mlo_force_bulk_wcid()'s use of a link -- this measures
+	 * driver/firmware-local readiness only, not AP-side link activation.
+	 */
+	unsigned long mlo_link_ready_jiffies[IEEE80211_MLD_MAX_NUM_LINKS];
+
+	/* TEST-ONLY (test_mt7927_defer_primary_authorize): links whose
+	 * primary STA_REC ASSOC authorize was withheld during a survivor
+	 * recreate because a partner link is being added in the same
+	 * transition. Cleared when the partner's MLD retouch authorizes it
+	 * with the full two-link list; anything still set at the end of the
+	 * add path is authorized as a fallback.
+	 */
+	u8 mlo_defer_auth_links;
+
+	/* STA-owned post-key-switch standalone SUB_LINK ROC pending state
+	 * and two-stage trigger (test_mt7927_sublink_postkey). Peer-owned,
+	 * not VIF-owned: activation needs a lifetime-safe struct
+	 * ieee80211_sta * for mt7925_mac_sta_add_links()/
+	 * mt7925_mac_link_sta_assoc(), and a VIF-only worker has no safe way
+	 * to rediscover the peer STA (ieee80211_find_sta() is RCU-only-valid;
+	 * mt792x_vif caches no peer pointer at all -- see the investigation
+	 * history for why this was tried and rejected first). Both work
+	 * items are initialized exactly once in mt7925_mac_sta_add(), before
+	 * either can be queued, and cancelled at MT76_STA_EVENT_DISASSOC,
+	 * which fires strictly before this object is freed and strictly
+	 * before dev->mt76.mutex is ever taken in that call path, making
+	 * cancellation deadlock-free against stage2 (which needs that
+	 * mutex).
+	 */
+	bool postkey_pending;
+	u8 postkey_sublink_id;
+	u8 postkey_survivor_id;
+	u32 postkey_generation;
+	bool postkey_roc_attempted;
+	struct wiphy_work postkey_stage1;
+	struct work_struct postkey_stage2;
 };
 
 DECLARE_EWMA(rssi, 10, 8);
@@ -258,6 +351,9 @@ struct mt792x_nan {
 	bool lowpower_mode;
 };
 #endif
+/* MLO per-association state */
+#include "mt792x_mlo_state.h"
+
 
 struct mt792x_vif {
 	struct mt792x_bss_conf bss_conf; /* must be first */
@@ -287,7 +383,75 @@ struct mt792x_vif {
 	 */
 	struct mt76_wcid nan_dw_wcid;
 #endif
+	/* mt7925 MLO auto link-steering (see mt7925_mlo_steer_work()). The
+	 * firmware RSSI-monitor event carries no link/bss identifier, so
+	 * only one link can be armed at a time; mt7925_mlo_rotate_rssi_monitor()
+	 * cycles the monitor through every valid link each steering tick, so
+	 * each link's entry here is only refreshed roughly once per (tick
+	 * interval * number of valid links). MT792X_MLO_RSSI_UNKNOWN marks a
+	 * link that has never been sampled yet.
+	 */
+	s8 mlo_link_rssi[IEEE80211_MLD_MAX_NUM_LINKS];
+	unsigned long mlo_link_rssi_jiffies[IEEE80211_MLD_MAX_NUM_LINKS];
+	bool mlo_auto_steering;
+	bool mlo_rssi_monitor_enabled;
+	/* Link the firmware RSSI monitor is currently armed against. The
+	 * monitor event carries no bss/link identifier, so only one link
+	 * can ever be monitored at a time; mt7925_mlo_steer_work() rotates
+	 * this through every valid link each tick. Since the driver itself
+	 * commands which link is armed, attributing the next event to this
+	 * value is unambiguous even without a bss_idx in the event.
+	 */
+	u8 mlo_rssi_monitor_link_id;
+
+	/* Copy of what mt7925_mcu_sta_eht_mld_tlv() (mcu.c) last put into the
+	 * outgoing STA_REC_EHT_MLD TLV's str_cap[]/eml_cap[] -- those bytes
+	 * only ever live in a transient skb freed right after the MCU send,
+	 * so debugfs (mlo_str_cap) needs its own copy to read back.
+	 */
+	u8 mlo_adv_str_cap[3];
+	u8 mlo_adv_eml_cap[3];
+	bool mlo_adv_is_str;
+	unsigned long mlo_last_switch_jiffies;
+	struct delayed_work mlo_steer_work;
+	struct mt792x_mlo_completion mlo_completion;
+	struct mt792x_mlo_ticket mlo_steer_ticket;
+	struct mt7927_mlo_state mt7927_mlo;
+
+	/* Automatic exploratory steering FSM. A pair requiring a dormant
+	 * resident link with no live RSSI can only be judged by actually
+	 * activating it (see MLO_STEER_UNKNOWN handling, main.c) -- these
+	 * fields track that in-flight exploration so steer_work can validate
+	 * and, if the substitute proves bad, roll back automatically instead
+	 * of leaving a userspace tester to notice and fix it by hand.
+	 */
+	bool mlo_steer_validating;
+	/* Set once a failed validation has requested the rollback transition
+	 * but before vif->active_links has been confirmed back at
+	 * mlo_steer_prev_pair. Queue acceptance is not completion. The owned
+	 * wiphy operation must return from the synchronous core setter and
+	 * the same ticket must pass independent RX validation before either
+	 * forward or rollback can be confirmed. Pending ticks retain it.
+	 */
+	bool mlo_steer_rollback_pending;
+	u16 mlo_steer_prev_pair;
+	u16 mlo_steer_pending_pair;
+	unsigned long mlo_steer_validate_deadline;
+	/* Per-link cooldown after a failed exploratory substitution, so a
+	 * link that just proved bad isn't immediately re-tried next tick.
+	 */
+	unsigned long mlo_steer_link_cooldown[IEEE80211_MLD_MAX_NUM_LINKS];
+	/* Per-link counter snapshot taken at the instant a transition is
+	 * requested, so validation can require REAL tx/rx delta progress
+	 * instead of merely checking that the WCID/key exist.
+	 */
+	struct {
+		u64 tx_bytes, rx_bytes;
+		u32 tx_packets, rx_packets, airtime_us;
+	} mlo_steer_snapshot[IEEE80211_MLD_MAX_NUM_LINKS];
 };
+
+#define MT792X_MLO_RSSI_UNKNOWN		S8_MIN
 
 struct mt792x_phy {
 	struct mt76_phy *mt76;
@@ -320,12 +484,51 @@ struct mt792x_phy {
 	void *clc[MT792x_CLC_MAX_NUM];
 	u64 chip_cap;
 	u16 eml_cap;
+	/* Firmware MLO capability record (NIC_CAP tag 0x22), decoded as MediaTek's
+	 * CAP_MLO_CAP: the Windows driver stores the same bytes in nicCfgChipCapMlo
+	 * (0x1401192d0) and the vendor source calls it nicCfgChipCapMLO(). Only
+	 * the 16-bit non-AP EML capability used to be read, from the middle of it.
+	 */
+	struct {
+		bool valid;
+		u8 nonap_eml_support;
+		u8 ap_eml_support;
+		u8 max_simul_links;
+		u8 link3_band_limit;
+		u8 hybrid_mlo;
+		u16 nonap_eml_cap;
+		u16 ap_eml_cap;
+		u8 raw[12];
+	} mlo_fw_cap;
 
 	struct work_struct roc_work;
 	struct timer_list roc_timer;
 	wait_queue_head_t roc_wait;
 	u8 roc_token_id;
 	bool roc_grant;
+	/* MLO JOIN ROC reservation: the slots firmware has granted (held) are
+	 * kept apart from a request that is still in flight (pending). The
+	 * firmware keeps a reservation per (token, bss_idx), so every held
+	 * slot has to be released again under its owning token or it will
+	 * silently refuse the next multi-link ROC request. See
+	 * mt7925/mlo_roc_state.h.
+	 */
+	struct mt7925_mlo_roc_state mlo_roc;
+	/* Dedicated completion state for the standalone UNI_ROC_SUB_LINK
+	 * experiment (mt7925_set_sublink_roc()). Kept separate from
+	 * roc_grant/roc_token_id: the shared full-JOIN GRANT handler
+	 * (UNI_EVENT_ROC_GRANT, tag=0) must remain completely unaffected, and
+	 * a token match is required before this can be set -- a stale or
+	 * unrelated tag=0/tag=4 event must never satisfy this wait.
+	 * sublink_roc_token_id == 0 means no sublink ROC is outstanding.
+	 */
+	u8 sublink_roc_token_id;
+	/* test-only held-token attach (test_mt7927_mlo_roc_attach): set by the
+	 * SUB_LINK/GRANT handlers when the event matches mlo_roc.attach_pending.
+	 */
+	bool roc_attach_done;
+	bool sublink_roc_done;
+	u8 sublink_roc_status;
 	bool roc_notify; /* mac80211 expects the expiry of this ROC */
 	u8 roc_bss_idx;
 };
@@ -432,6 +635,15 @@ struct mt792x_dev {
 	struct sk_buff_head ipv6_ns_list;
 
 	enum environment_cap country_ie_env;
+	struct wiphy_work regd_own_work;
+	int (*regd_own_push)(struct mt792x_dev *dev, u8 *alpha2,
+			     enum environment_cap env);
+	char regd_own_pending[2];
+	char regd_user_alpha2[2];
+	bool regd_own_ie;
+	bool regd_own_busy;
+	bool regd_own_resend;
+
 	u32 backup_l1;
 	u32 backup_l2;
 
@@ -501,10 +713,30 @@ mt792x_vif_to_link_rcu(struct mt792x_vif *mvif, u8 link_id)
 	return bss_conf ? bss_conf : &mvif->bss_conf;
 }
 
+/* Explicit-ID sampling by the ordinary steering validator is RCU protected,
+ * not protected by mt76.mutex. Never use the TX/unspecified-link selector.
+ */
+static inline struct mt792x_link_sta *
+mt792x_sta_link_rcu(struct mt792x_sta *msta, unsigned int link_id)
+{
+	struct ieee80211_vif *vif;
+
+	if (!msta || link_id >= IEEE80211_MLD_MAX_NUM_LINKS)
+		return NULL;
+	if (!msta->vif)
+		return &msta->deflink;
+	vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
+	if (!ieee80211_vif_is_mld(vif))
+		return &msta->deflink;
+	return rcu_dereference(msta->link[link_id]);
+}
+
 static inline struct mt792x_link_sta *
 mt792x_sta_to_link(struct mt792x_sta *msta, u8 link_id)
 {
-	if (!mt792x_vif_is_mld_link(msta->vif, link_id))
+	if (!msta)
+		return NULL;
+	if (!msta->vif || !mt792x_vif_is_mld_link(msta->vif, link_id))
 		return &msta->deflink;
 
 	return rcu_dereference_protected(msta->link[link_id],
@@ -547,7 +779,7 @@ mt792x_perf_account_rx(struct mt792x_dev *dev, struct mt76_wcid *wcid, u32 len)
 static inline struct mt792x_link_sta *
 mt792x_sta_to_link_rcu(struct mt792x_sta *msta, u8 link_id)
 {
-	if (!mt792x_vif_is_mld_link(msta->vif, link_id))
+	if (!msta->vif || !mt792x_vif_is_mld_link(msta->vif, link_id))
 		return &msta->deflink;
 
 	return rcu_dereference(msta->link[link_id]);
@@ -890,5 +1122,16 @@ static inline u32 mt792x_acpi_get_mtcl_conf(struct mt792x_phy *phy, char *alpha2
 	return MT792X_ACPI_MTCL_INVALID;
 }
 #endif
+
+bool mt792x_regd_own_active(struct mt792x_dev *dev);
+int mt792x_regd_own_init(struct mt792x_phy *phy,
+			 int (*push)(struct mt792x_dev *dev, u8 *alpha2,
+				     enum environment_cap env));
+void mt792x_regd_own_notifier(struct mt792x_dev *dev,
+			      struct regulatory_request *req);
+int mt792x_regd_own_hint(struct mt792x_dev *dev, const char *alpha2);
+void mt792x_regd_own_assoc(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+			   u64 changed);
+void mt792x_regd_own_reset(struct mt792x_phy *phy);
 
 #endif /* __MT7925_H */

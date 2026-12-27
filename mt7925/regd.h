@@ -71,6 +71,7 @@ bool mt7925_regd_is_valid_channel(struct mt792x_dev *dev,
 				  enum nl80211_band band,
 				  struct ieee80211_channel *chan);
 int mt7925_regd_init(struct mt792x_phy *phy);
+bool mt7925_regd_own_db(struct mt792x_phy *phy);
 
 #endif
 

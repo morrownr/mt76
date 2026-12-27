@@ -176,6 +176,25 @@ if [ -d /usr/src/${DRV_NAME}-${DRV_VERSION} ]; then
 	rm -rf /usr/src/${DRV_NAME}-${DRV_VERSION}
 fi
 
+# MT7927 multi-link parts, installed only when an MT7927 was present. Remove
+# them so an uninstall is complete; these are no-ops on every other system.
+MLO_OVERRIDE="/lib/modules/${KVER}/updates/mt7927-mac80211"
+if [ -d "${MLO_OVERRIDE}" ]; then
+	printf "  Removing patched mac80211 from %s\n" "${MLO_OVERRIDE}"
+	rm -rf "${MLO_OVERRIDE}"
+	rmdir --ignore-fail-on-non-empty /lib/modules/"${KVER}"/updates 2>/dev/null
+	/sbin/depmod -a "${KVER}"
+fi
+if [ -f /usr/local/sbin/mt7927-mlo-skip-band.sh ]; then
+	printf "  Removing steering helper /usr/local/sbin/mt7927-mlo-skip-band.sh\n"
+	rm -f /usr/local/sbin/mt7927-mlo-skip-band.sh
+fi
+if [ -f /etc/udev/rules.d/90-mt7927-mlo-skip-band.rules ]; then
+	printf "  Removing udev rule 90-mt7927-mlo-skip-band.rules\n"
+	rm -f /etc/udev/rules.d/90-mt7927-mlo-skip-band.rules
+	udevadm control --reload 2>/dev/null || true
+fi
+
 make clean >/dev/null 2>&1
 
 printf '%s  Clean.%s\n' "${GREEN}" "${NC}"

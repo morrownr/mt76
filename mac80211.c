@@ -5,6 +5,7 @@
 #include <linux/sched.h>
 #include <linux/of.h>
 #include "mt76.h"
+#include "mt76_connac.h"
 
 #define CHAN2G(_idx, _freq) {			\
 	.band = NL80211_BAND_2GHZ,		\
@@ -1377,10 +1378,10 @@ int mt76_rx_signal(u8 chain_mask, s8 *chain_signal)
 }
 EXPORT_SYMBOL(mt76_rx_signal);
 
-/* compat: the receive API moved to link stations in kernel 7.4 */
 static void
 mt76_rx_convert(struct mt76_dev *dev, struct sk_buff *skb,
 		struct ieee80211_hw **hw,
+/* compat: mac80211 derives the RX link from the link STA argument in kernel 7.4 (not in 7.3.0-rc4) */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
 		struct ieee80211_link_sta **link_sta)
 #else
@@ -1390,6 +1391,7 @@ mt76_rx_convert(struct mt76_dev *dev, struct sk_buff *skb,
 	struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB(skb);
 	struct ieee80211_hdr *hdr = mt76_skb_get_hdr(skb);
 	struct mt76_rx_status mstat;
+/* compat: mac80211 derives the RX link from the link STA argument in kernel 7.4 (not in 7.3.0-rc4) */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
 	struct ieee80211_sta *sta;
 #endif
@@ -1433,7 +1435,9 @@ mt76_rx_convert(struct mt76_dev *dev, struct sk_buff *skb,
 	memcpy(status->chain_signal, mstat.chain_signal,
 	       sizeof(mstat.chain_signal));
 
+/* compat: mac80211 derives the RX link from the link STA argument in kernel 7.4 (not in 7.3.0-rc4) */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
+	/* mac80211 now derives RX link identity from the link STA argument. */
 	sta = wcid_to_sta(mstat.wcid);
 	if (!sta)
 		*link_sta = NULL;
@@ -1530,9 +1534,30 @@ skip_hdr_check:
 	BUILD_BUG_ON(sizeof(status->iv) != sizeof(wcid->rx_group_pn->pn[0][0]));
 	ret = memcmp(status->iv, rx_pn, sizeof(status->iv));
 	if (ret <= 0) {
+		if (wcid->link_valid &&
+		    unlikely(READ_ONCE(mt76_mlo_diag_trace)))
+			printk(KERN_INFO
+			      "MLO_RX_PN_DROP: wcid=%u link=%d security_idx=%d incoming_pn=%02x%02x%02x%02x%02x%02x stored_pn=%02x%02x%02x%02x%02x%02x\n",
+			      wcid->idx, wcid->link_id, security_idx,
+			      status->iv[0], status->iv[1], status->iv[2],
+			      status->iv[3], status->iv[4], status->iv[5],
+			      rx_pn[0],
+			      rx_pn[1],
+			      rx_pn[2],
+			      rx_pn[3],
+			      rx_pn[4],
+			      rx_pn[5]);
 		status->flag |= RX_FLAG_ONLY_MONITOR;
 		return;
 	}
+
+	if (wcid->link_valid &&
+	    unlikely(READ_ONCE(mt76_mlo_diag_trace)))
+		printk(KERN_INFO
+		      "MLO_RX_PN_OK: wcid=%u link=%d security_idx=%d pn=%02x%02x%02x%02x%02x%02x\n",
+		      wcid->idx, wcid->link_id, security_idx,
+		      status->iv[0], status->iv[1], status->iv[2],
+		      status->iv[3], status->iv[4], status->iv[5]);
 
 	memcpy(rx_pn, status->iv, sizeof(status->iv));
 
@@ -1704,7 +1729,7 @@ mt76_check_sta(struct mt76_dev *dev, struct sk_buff *skb)
 void mt76_rx_complete(struct mt76_dev *dev, struct sk_buff_head *frames,
 		      struct napi_struct *napi)
 {
-/* compat: the receive API moved to link stations in kernel 7.4 */
+/* compat: mac80211 derives the RX link from the link STA argument in kernel 7.4 (not in 7.3.0-rc4) */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 4, 0)
 	struct ieee80211_link_sta *sta;
 #else
@@ -1850,7 +1875,12 @@ mt76_sta_add(struct mt76_phy *phy, struct ieee80211_vif *vif,
 		ewma_signal_init(&wcid->rssi);
 		rcu_assign_pointer(dev->wcid[wcid->idx], wcid);
 		mt76_wcid_init(wcid, phy->band_idx);
-	} else {
+	} else if (!ieee80211_vif_is_mld(vif) || !is_mt7927(dev)) {
+		/* For MLD vifs the driver assigns a per-link band_idx to
+		 * each affiliated link's own wcid (see e.g. mt7925's
+		 * link_sta_add/link_bss_add); phy->band_idx is a single
+		 * per-phy value and would clobber that per-link context.
+		 */
 		wcid->phy_idx = phy->band_idx;
 	}
 

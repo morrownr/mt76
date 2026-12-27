@@ -16,6 +16,8 @@
 #   sudo make install          Install modules and run depmod
 #   sudo make sign-install     Sign the modules for Secure Boot, then install
 #   sudo make install_fw       Install firmware files
+#   make check_deps            Check what MT7927 multi-link operation needs besides the driver
+#   make check_kernel          Stop with an error if an MT7927 is present and the kernel is too old for it
 #   sudo make uninstall        Remove installed modules
 
 ifneq ($(KERNELRELEASE),)
@@ -69,7 +71,8 @@ mt76_connac_lib_git-y := mt76_connac_mcu.o mt76_connac_mac.o mt76_connac3_mac.o
 obj-m += mt792x_lib_git.o
 mt792x_lib_git-y := \
 	mt792x_core.o mt792x_mac.o mt792x_trace.o \
-	mt792x_debugfs.o mt792x_dma.o
+	mt792x_debugfs.o mt792x_dma.o \
+	mt792x_regd_own.o regdb_mt7927.o
 mt792x_lib_git-$(CONFIG_ACPI) += mt792x_acpi_sar.o
 
 obj-m += mt792x_usb_git.o
@@ -130,7 +133,7 @@ MOK_CERT  ?= $(MOK_DIR)/MOK.der
 SIGN_FILE ?= $(KDIR)/scripts/sign-file
 SIGN_HASH ?= sha256
 
-.PHONY: modules clean install sign-install install_fw uninstall cleanup_target_system
+.PHONY: modules clean install mlo_post_install install_mlo_helper install_mac80211 sign-install install_fw uninstall cleanup_target_system check_deps check_kernel
 
 modules:
 	$(MAKE) -j$(NPROC) -C $(KDIR) M=$$PWD modules
@@ -163,6 +166,7 @@ cleanup_target_system:
 	depmod -a $(KVER)
 
 install:
+	@$(MAKE) --no-print-directory check_kernel
 	@echo "Installing mt76_git modules to $(MODDIR)..."
 	@find . -name "*_git.ko" -exec strip -g {} \;
 	@install -dvm 755 $(MODDIR)
@@ -186,6 +190,37 @@ install:
 		gzip -f $(MODDIR)/*.ko 2>/dev/null || true; \
 	fi
 	depmod -a $(KVER)
+	@$(MAKE) --no-print-directory mlo_post_install
+
+# The MT7927 multi-link steps of an install run only where an MT7927 is present, PCIe or USB,
+# as install-driver.sh does; any other adapter this tree builds is left alone.
+mlo_post_install:
+	@if sh mt7925/mlo/mt7927-detect.sh $(KVER) >/dev/null 2>&1; then \
+		$(MAKE) --no-print-directory install_mlo_helper; \
+		$(MAKE) --no-print-directory install_mac80211 || true; \
+		$(MAKE) --no-print-directory check_deps; \
+	fi
+
+install_mac80211:
+	@MOK_KEY="$(MOK_KEY)" MOK_CERT="$(MOK_CERT)" SIGN_FILE="$(SIGN_FILE)" SIGN_HASH="$(SIGN_HASH)" \
+		sh mt7925/mlo/mt7927-mac80211.sh install $(KVER)
+
+# The severity hint: after the driver gives a pair up it asks the supplicant, through a udev rule
+# and a small script, to skip that band for a while. Nothing depends on it: without it the
+# driver still steers, the supplicant just picks the anchor on its own. Paths follow the host.
+MLO_HELPER_DIR ?= /usr/local/sbin
+UDEV_RULES_DIR ?= /etc/udev/rules.d
+install_mlo_helper:
+	@if command -v systemd-run >/dev/null 2>&1 && command -v wpa_cli >/dev/null 2>&1 && [ -d $(UDEV_RULES_DIR) ]; then \
+		install -dvm 755 $(MLO_HELPER_DIR); \
+		install -vm 755 mt7925/mlo/mt7927-mlo-skip-band.sh $(MLO_HELPER_DIR)/mt7927-mlo-skip-band.sh; \
+		sed -e "s|/usr/local/sbin|$(MLO_HELPER_DIR)|g" -e "s|/usr/bin/systemd-run|$$(command -v systemd-run)|g" \
+			mt7925/mlo/mt7927-mlo-skip-band.rules > $(UDEV_RULES_DIR)/90-mt7927-mlo-skip-band.rules; \
+		echo "installed $(UDEV_RULES_DIR)/90-mt7927-mlo-skip-band.rules"; \
+		udevadm control --reload 2>/dev/null || true; \
+	else \
+		echo "severity hint helper not installed (needs systemd-run, wpa_cli and $(UDEV_RULES_DIR)); steering works without it"; \
+	fi
 
 sign-install:
 	@test -x $(SIGN_FILE) || { echo "$(SIGN_FILE) not found; install the kernel headers for $(KVER)"; exit 1; }
@@ -224,6 +259,58 @@ sign-install:
 		esac; fi; \
 	fi
 
+# What MT7927 multi-link operation (MLO) needs besides this driver. The values
+# are the ones the MLO path was proven on. Only the kernel stops an install, and
+# only where an MT7927 is present (check_kernel below); the other misses are
+# reported and never stop it: without them the adapter still works, single-link.
+#   kernel      7.0 or newer for an MT7927. mac80211.c carries the 7.4 change to
+#               the RX link interface.
+#   supplicant  wpa_supplicant 2.11 or newer built with MLO; it was proven
+#               with a hostap development build. 2.10 and older, which many
+#               distros ship, associate single-link.
+#   firmware    mediatek/mt7927 from linux-firmware, in /lib/firmware.
+MLO_MIN_KERNEL ?= 7.0
+MLO_MIN_WPA    ?= 2.11
+
+# An MT7927, PCIe or USB, needs MLO_MIN_KERNEL or newer. Where one is present an install for an older
+# kernel stops here, before anything is written; a host without an MT7927 is never affected.
+# install-driver.sh calls this target too, so the rule lives in one place.
+check_kernel:
+	@if sh mt7925/mlo/mt7927-detect.sh $(KVER) >/dev/null 2>&1; then \
+		kmaj=$$(echo "$(KVER)" | sed -E 's/^([0-9]+\.[0-9]+).*/\1/'); \
+		if [ "$$(printf '%s\n%s\n' "$(MLO_MIN_KERNEL)" "$$kmaj" | sort -V | head -n1)" != "$(MLO_MIN_KERNEL)" ]; then \
+			echo "An MT7927 is present and needs kernel $(MLO_MIN_KERNEL) or newer; the target kernel is $(KVER)."; \
+			echo "Nothing was installed. Boot a newer kernel, or build for one with: make KVER=<version>"; \
+			exit 1; \
+		fi; \
+	fi
+
+check_deps:
+	@echo "Checking MT7927 MLO dependencies..."
+	@kmaj=$$(echo "$(KVER)" | sed -E 's/^([0-9]+\.[0-9]+).*/\1/'); \
+	if [ "$$(printf '%s\n%s\n' "$(MLO_MIN_KERNEL)" "$$kmaj" | sort -V | head -n1)" = "$(MLO_MIN_KERNEL)" ]; then \
+		echo "  kernel $(KVER): ok"; \
+	else \
+		echo "  kernel $(KVER): older than $(MLO_MIN_KERNEL), an MT7927 will not install on it"; \
+	fi
+	@wpa=$$(command -v wpa_supplicant 2>/dev/null); \
+	if [ -z "$$wpa" ]; then \
+		echo "  wpa_supplicant: not found, MLO needs $(MLO_MIN_WPA) or newer built with MLO"; \
+	else \
+		wver=$$($$wpa -v 2>/dev/null | sed -nE '1s/^wpa_supplicant v([0-9]+\.[0-9]+).*/\1/p'); \
+		if [ -n "$$wver" ] && [ "$$(printf '%s\n%s\n' "$(MLO_MIN_WPA)" "$$wver" | sort -V | head -n1)" = "$(MLO_MIN_WPA)" ]; then \
+			echo "  wpa_supplicant $$wver ($$wpa): ok"; \
+		else \
+			echo "  wpa_supplicant $${wver:-unknown} ($$wpa): connects single-link, MLO needs $(MLO_MIN_WPA) or newer built with MLO"; \
+		fi; \
+	fi
+	@if [ -f $(FWDIR)/mt7927/WIFI_RAM_CODE_MT6639_2_1.bin ] || [ -f $(FWDIR)/mt7927/WIFI_RAM_CODE_MT6639_2_1.bin.zst ] || \
+	   [ -f $(FWDIR)/mt7927/WIFI_RAM_CODE_MT6639_2_1.bin.xz ] || [ -f $(FWDIR)/mt7927/WIFI_RAM_CODE_MT6639_2_1.bin.gz ]; then \
+		echo "  firmware $(FWDIR)/mt7927: ok"; \
+	else \
+		echo "  firmware $(FWDIR)/mt7927: missing, install linux-firmware"; \
+	fi
+
 install_fw:
 	@echo "Installing firmware to $(FWDIR)..."
 	@# Root-level firmware (mt76x0, mt76x2, mt792x family)
@@ -259,6 +346,9 @@ uninstall:
 	@echo "Removing mt76_git modules from $(MODDIR)..."
 	@rm -rvf $(MODDIR)
 	@rmdir -v --ignore-fail-on-non-empty /lib/modules/$(KVER)/extra 2>/dev/null || true
+	@rm -fv $(MLO_HELPER_DIR)/mt7927-mlo-skip-band.sh $(UDEV_RULES_DIR)/90-mt7927-mlo-skip-band.rules
+	@rm -rvf /lib/modules/$(KVER)/updates/mt7927-mac80211
+	@rmdir --ignore-fail-on-non-empty /lib/modules/$(KVER)/updates 2>/dev/null || true
 	depmod -a $(KVER)
 
 endif

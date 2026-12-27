@@ -6,13 +6,24 @@
 #include <linux/pci.h>
 #include <linux/module.h>
 #include <linux/ctype.h>
+#include <linux/delay.h>
 #include <net/ipv6.h>
+#include "mlo_retouch_primary.h"
 #include "mt7925.h"
 #include "p2p.h"
+#include "mlo_roc_delta.h"
+#include "mlo_pair_transition.h"
+#include "mlo_roc_state.h"
+#include "mlo/mlo.h"
+#include "mlo/pairs.h"
+#include "mlo/association.h"
+#include "mlo/radio.h"
 #include "regd.h"
 #include "mcu.h"
 #include "mac.h"
 #include "nan.h"
+
+
 
 static void
 mt7925_init_he_caps(struct mt792x_phy *phy, enum nl80211_band band,
@@ -265,36 +276,6 @@ mt7925_init_eht_caps(struct mt792x_phy *phy, enum nl80211_band band,
 	}
 }
 
-int mt7925_init_mlo_caps(struct mt792x_phy *phy)
-{
-	struct wiphy *wiphy = phy->mt76->hw->wiphy;
-	static const u8 ext_capa_sta[] = {
-		[0] = WLAN_EXT_CAPA1_EXT_CHANNEL_SWITCHING,
-		[2] = WLAN_EXT_CAPA3_MULTI_BSSID_SUPPORT,
-		[7] = WLAN_EXT_CAPA8_OPMODE_NOTIF,
-	};
-	static struct wiphy_iftype_ext_capab ext_capab[] = {
-		{
-			.iftype = NL80211_IFTYPE_STATION,
-			.extended_capabilities = ext_capa_sta,
-			.extended_capabilities_mask = ext_capa_sta,
-			.extended_capabilities_len = sizeof(ext_capa_sta),
-		},
-	};
-
-	if (!(phy->chip_cap & MT792x_CHIP_CAP_MLO_EN))
-		return 0;
-
-	ext_capab[0].eml_capabilities = phy->eml_cap;
-	ext_capab[0].mld_capa_and_ops =
-		u16_encode_bits(0, IEEE80211_MLD_CAP_OP_MAX_SIMUL_LINKS);
-
-	wiphy->flags |= WIPHY_FLAG_SUPPORTS_MLO;
-	wiphy->iftype_ext_capab = ext_capab;
-	wiphy->num_iftype_ext_capab = ARRAY_SIZE(ext_capab);
-
-	return 0;
-}
 
 static void
 __mt7925_set_stream_he_eht_caps(struct mt792x_phy *phy,
@@ -321,6 +302,28 @@ __mt7925_set_stream_he_eht_caps(struct mt792x_phy *phy,
 	}
 
 	_ieee80211_set_sband_iftype_data(sband, data, n);
+
+	for (i = 0; i < n; i++) {
+		const struct ieee80211_sta_eht_cap *eht = &data[i].eht_cap;
+
+		dev_info(phy->dev->mt76.dev,
+			 "MLO_EHT_CAP_TRACE: register band=%d idx=%d sband=%p iftd=%p n_iftd=%d types=0x%llx sta=%d dev_has_eht=%d has_he=%d has_eht=%d phy0=0x%02x phy1=0x%02x phy2=0x%02x mcs80=%*ph mcs160=%*ph mcs320=%*ph cap320=%d\n",
+			 band, i, sband, &data[i], n,
+			 (unsigned long long)data[i].types_mask,
+			 !!(data[i].types_mask & BIT(NL80211_IFTYPE_STATION)),
+			 phy->dev->has_eht, data[i].he_cap.has_he,
+			 eht->has_eht, eht->eht_cap_elem.phy_cap_info[0],
+			 eht->eht_cap_elem.phy_cap_info[1],
+			 eht->eht_cap_elem.phy_cap_info[2],
+			 (int)sizeof(eht->eht_mcs_nss_supp.bw._80),
+			 &eht->eht_mcs_nss_supp.bw._80,
+			 (int)sizeof(eht->eht_mcs_nss_supp.bw._160),
+			 &eht->eht_mcs_nss_supp.bw._160,
+			 (int)sizeof(eht->eht_mcs_nss_supp.bw._320),
+			 &eht->eht_mcs_nss_supp.bw._320,
+			 !!(eht->eht_cap_elem.phy_cap_info[0] &
+			    IEEE80211_EHT_PHY_CAP0_320MHZ_IN_6GHZ));
+	}
 }
 
 void mt7925_set_stream_he_eht_caps(struct mt792x_phy *phy)
@@ -376,18 +379,199 @@ static int mt7925_start(struct ieee80211_hw *hw)
 	return err;
 }
 
-static void mt7925_mac_link_bss_unwind(struct mt792x_dev *dev,
-				       struct mt792x_bss_conf *mconf,
-				       struct mt792x_link_sta *mlink)
+/* Mutex-free core of mt7925_mac_link_sta_assoc(): callers that already hold
+ * dev->mt76.mutex (e.g. mt7925_mac_sta_add_links(), which every real caller
+ * invokes with the mutex already acquired) must call this directly instead
+ * of mt7925_mac_link_sta_assoc() -- that one acquires the mutex itself and
+ * would self-deadlock. This was proven live: the deadlock hung the whole
+ * kernel (hung_task detector logged unrelated tasks blocked on the same
+ * mutex chain) and forced a hardware watchdog reset.
+ */
+int mt7925_mac_link_sta_assoc(struct mt792x_dev *dev,
+			       struct ieee80211_vif *vif,
+			       struct ieee80211_link_sta *link_sta)
 {
-	rcu_assign_pointer(dev->mt76.wcid[mlink->wcid.idx], NULL);
-	mt76_wcid_cleanup(&dev->mt76, &mlink->wcid);
-	dev->mt76.vif_mask &= ~BIT_ULL(mconf->mt76.idx);
-	mconf->vif->phy->omac_mask &= ~BIT_ULL(mconf->mt76.omac_idx);
-	mt7925_p2p_bmc_remove(dev, mconf);
+	struct ieee80211_bss_conf *link_conf;
+	struct mt792x_link_sta *mlink;
+	struct mt792x_sta *msta;
+	int err;
+
+	msta = (struct mt792x_sta *)link_sta->sta->drv_priv;
+	mlink = mt792x_sta_to_link(msta, link_sta->link_id);
+
+	/* Real bug, pre-existing: this always resolved link_conf via
+	 * msta->deflink_id regardless of which link's link_sta was actually
+	 * passed in, so admitting a SECONDARY link pushed BSS_INFO using the
+	 * PRIMARY's own bss_conf/ctx (band_idx, chanctx, bss_idx all
+	 * belonging to the wrong link) combined with the secondary's real
+	 * link_sta. Live testing proved the effect: forcing traffic onto a
+	 * secondary link kept showing tx_pkts incrementing but
+	 * cum_tx_airtime_us stuck at exactly 0, on every association tried,
+	 * regardless of which link was secondary -- because every admission
+	 * for a non-deflink link was silently using the wrong BSS context
+	 * the whole time. Resolve link_conf from the link actually being
+	 * admitted instead.
+	 */
+	if (ieee80211_vif_is_mld(vif)) {
+		link_conf = mt792x_vif_to_bss_conf(vif, link_sta->link_id);
+	} else {
+		link_conf = mt792x_vif_to_bss_conf(vif, vif->bss_conf.link_id);
+	}
+
+	if (vif->type == NL80211_IFTYPE_STATION && !link_sta->sta->tdls) {
+		struct mt792x_bss_conf *mconf;
+
+		mconf = mt792x_link_conf_to_mconf(link_conf);
+		err = mt7925_mcu_add_bss_info(&dev->phy, mconf->mt76.ctx,
+					     link_conf, link_sta, true);
+		if (err)
+			return err;
+	}
+
+	ewma_avg_signal_init(&mlink->avg_ack_signal);
+
+	mt7925_mac_wtbl_update(dev, mlink->wcid.idx,
+			       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
+	memset(mlink->airtime_ac, 0, sizeof(mlink->airtime_ac));
+
+	return mt7925_mcu_sta_update(dev, link_sta, vif, mlink, true,
+				     MT76_STA_INFO_STATE_ASSOC, NULL);
 }
 
-static int mt7925_mac_link_bss_add(struct mt792x_dev *dev,
+int mt7925_mac_link_sta_assoc_locked(struct mt76_dev *mdev,
+					     struct ieee80211_vif *vif,
+					     struct ieee80211_link_sta *link_sta)
+{
+	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
+	int err;
+
+	mt792x_mutex_acquire(dev);
+	err = mt7925_mac_link_sta_assoc(dev, vif, link_sta);
+	mt792x_mutex_release(dev);
+	return err;
+}
+
+/* compat: the cfg80211 NAN API arrived in kernel 7.2 */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
+/* Mark per-peer NAN group key WTBLs as unallocated at station add time.
+ * Pairs with mt7925_nan_peer_wcids_free() at station remove time.
+ */
+void mt7925_nan_sta_wcids_init(struct mt792x_sta *msta)
+{
+	msta->nan_rx_gtk_wcid.idx = MT792x_WCID_IDX_UNSET;
+	msta->nan_rx_igtk_wcid.idx = MT792x_WCID_IDX_UNSET;
+}
+
+/* Free a lazily-allocated per-peer NAN group key WTBL and reset its sentinel. */
+static void mt7925_nan_wcid_free(struct mt76_dev *mdev, struct mt76_wcid *wcid)
+{
+	u16 idx = wcid->idx;
+
+	rcu_assign_pointer(mdev->wcid[idx], NULL);
+	mt76_wcid_cleanup(mdev, wcid);
+	mt76_wcid_mask_clear(mdev->wcid_mask, idx);
+	wcid->idx = MT792x_WCID_IDX_UNSET;
+}
+
+/* Release any lazily-allocated per-peer NAN group key WTBLs for a departing
+ * station.  Called from mt7925_mac_link_sta_remove() after the primary WTBL
+ * is already freed, so the NAN-specific cleanup is clearly separated from the
+ * generic STA teardown path.
+ */
+static void mt7925_nan_peer_wcids_free(struct mt76_dev *mdev,
+				       struct ieee80211_vif *vif,
+				       struct ieee80211_sta *sta)
+{
+	struct mt792x_sta *msta = (struct mt792x_sta *)sta->drv_priv;
+
+	if (vif->type == NL80211_IFTYPE_NAN_DATA &&
+	    msta->nan_rx_gtk_wcid.idx != MT792x_WCID_IDX_UNSET)
+		mt7925_nan_wcid_free(mdev, &msta->nan_rx_gtk_wcid);
+
+	if (msta->nan_rx_igtk_wcid.idx != MT792x_WCID_IDX_UNSET)
+		mt7925_nan_wcid_free(mdev, &msta->nan_rx_igtk_wcid);
+}
+#endif
+
+void
+mt7925_mac_sta_deflink_move(struct ieee80211_sta *sta, unsigned long links)
+{
+	struct mt792x_sta *msta = (struct mt792x_sta *)sta->drv_priv;
+	struct mt792x_link_sta *mlink;
+	unsigned int link_id;
+
+	/* prefer the secondary of the firmware's MLD record, so that the TXDs
+	 * keep naming a link of its pair until a link add sends a new record
+	 */
+	if (links & BIT(msta->seclink_id))
+		link_id = msta->seclink_id;
+	else
+		link_id = __ffs(links);
+
+	mlink = mt792x_sta_to_link(msta, link_id);
+	msta->deflink_id = link_id;
+	mt76_sta_txq_wcid_set(sta, mlink->wcid.idx);
+}
+
+void mt7925_mac_link_sta_remove(struct mt76_dev *mdev,
+				struct ieee80211_vif *vif,
+				struct ieee80211_link_sta *link_sta,
+				struct mt792x_link_sta *mlink)
+{
+	struct mt792x_sta *msta = (struct mt792x_sta *)link_sta->sta->drv_priv;
+	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
+	struct mt76_wcid *wcid = &mlink->wcid;
+	struct ieee80211_bss_conf *link_conf;
+	u8 link_id = link_sta->link_id;
+	u16 idx = wcid->idx;
+
+	mt7925_roc_abort_sync(dev);
+
+	mt76_connac_free_pending_tx_skbs(&dev->pm, wcid);
+	mt76_connac_pm_wake(&dev->mphy, &dev->pm);
+
+	mt7925_mcu_sta_update(dev, link_sta, vif, mlink, false,
+			      MT76_STA_INFO_STATE_NONE, NULL);
+	mt7925_mac_wtbl_update(dev, mlink->wcid.idx,
+			       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
+
+	link_conf = mt792x_vif_to_bss_conf(vif, link_id);
+
+	if (vif->type == NL80211_IFTYPE_STATION && !link_sta->sta->tdls) {
+		struct mt792x_bss_conf *mconf;
+
+		mconf = mt792x_link_conf_to_mconf(link_conf);
+
+		if (ieee80211_vif_is_mld(vif))
+			mt792x_mac_link_bss_remove(dev, mconf, mlink);
+		else
+			mt7925_mcu_add_bss_info(&dev->phy, mconf->mt76.ctx, link_conf,
+						link_sta, false);
+	}
+
+	spin_lock_bh(&mdev->sta_poll_lock);
+	if (!list_empty(&mlink->wcid.poll_list))
+		list_del_init(&mlink->wcid.poll_list);
+	spin_unlock_bh(&mdev->sta_poll_lock);
+
+	rcu_assign_pointer(dev->mt76.wcid[idx], NULL);
+	mt76_wcid_cleanup(mdev, wcid);
+	/* __mt76_sta_remove() frees the index of the embedded wcid */
+	if (mlink == &msta->deflink)
+		msta->deflink_idx_kept = true;
+	else
+		mt76_wcid_mask_clear(mdev->wcid_mask, idx);
+
+/* compat: the cfg80211 NAN API arrived in kernel 7.2 */
+#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
+	if (vif->type == NL80211_IFTYPE_NAN || vif->type == NL80211_IFTYPE_NAN_DATA)
+		mt7925_nan_peer_wcids_free(mdev, vif, link_sta->sta);
+#endif
+
+	mt76_connac_power_save_sched(&dev->mphy, &dev->pm);
+}
+
+int mt7925_mac_link_bss_add(struct mt792x_dev *dev,
 				   struct ieee80211_bss_conf *link_conf,
 				   struct mt792x_link_sta *mlink)
 {
@@ -408,26 +592,22 @@ static int mt7925_mac_link_bss_add(struct mt792x_dev *dev,
 		}
 	}
 
-	mconf->mt76.omac_idx = ieee80211_vif_is_mld(vif) ?
-			       0 : mconf->mt76.idx;
-	mconf->mt76.band_idx = 0xff;
-
 	mconf->absent = false;
+	if (ieee80211_vif_is_mld(vif)) {
+		mt7927_mlo_assoc_prepare_bss(dev, link_conf, mconf);
+	} else {
+		mconf->mt76.omac_idx = mconf->mt76.idx;
+		mconf->mt76.band_idx = 0xff;
+		if (is_mt7927(&dev->mt76)) {
+			struct ieee80211_channel *chan = link_conf->chanreq.oper.chan;
 
-	if (is_mt7927(&dev->mt76)) {
-		struct ieee80211_channel *chan;
-
-		if (link_conf->chanreq.oper.chan)
-			chan = link_conf->chanreq.oper.chan;
-		else
-			chan = mvif->phy->mt76->chandef.chan;
-
-		mconf->mt76.band_idx = mt7927_band_idx(chan->band);
+			if (!chan)
+				chan = mvif->phy->mt76->chandef.chan;
+			mconf->mt76.band_idx = mt7927_band_idx(chan->band);
+		}
+		mconf->mt76.wmm_idx = mconf->mt76.idx % MT76_CONNAC_MAX_WMM_SETS;
+		mconf->mt76.link_idx = hweight16(mvif->valid_links);
 	}
-
-	mconf->mt76.wmm_idx = ieee80211_vif_is_mld(vif) ?
-			      0 : mconf->mt76.idx % MT76_CONNAC_MAX_WMM_SETS;
-	mconf->mt76.link_idx = hweight16(mvif->valid_links);
 
 	if (mvif->phy->mt76->chandef.chan &&
 	    mvif->phy->mt76->chandef.chan->band != NL80211_BAND_2GHZ)
@@ -458,13 +638,16 @@ static int mt7925_mac_link_bss_add(struct mt792x_dev *dev,
 
 	rcu_assign_pointer(dev->mt76.wcid[idx], &mlink->wcid);
 
+	if (READ_ONCE(mt76_mlo_diag_trace) || READ_ONCE(mt7925_mlo_ctl_trace))
+		printk(KERN_INFO
+		      "MLO_BSS_ADD_REACHED: link_id=%u is_primary=%d bss_idx=%u wcid=%u\n",
+		      mconf->link_id, mconf == &mvif->bss_conf,
+		      mconf->mt76.idx, mlink->wcid.idx);
+
 	ret = mt76_connac_mcu_uni_add_dev(&dev->mphy, link_conf, &mconf->mt76,
 					  &mlink->wcid, true);
-	if (ret) {
-		if (mconf != &mvif->bss_conf)
-			mt7925_mac_link_bss_unwind(dev, mconf, mlink);
-		goto out;
-	}
+	if (ret)
+		goto free_host;
 
 	if (vif->txq) {
 		mtxq = (struct mt76_txq *)vif->txq->drv_priv;
@@ -485,6 +668,27 @@ static int mt7925_mac_link_bss_add(struct mt792x_dev *dev,
 	}
 #endif
 
+	return 0;
+
+free_host:
+	mt7925_p2p_bmc_remove(dev, mconf);
+	/* The firmware BSS was never created, so unwind only the host-side
+	 * state allocated above. Do NOT call mt792x_mac_link_bss_remove()
+	 * here: it would issue a UNI_ADD_DEV(false) for a device the firmware
+	 * does not know about.
+	 */
+	rcu_assign_pointer(dev->mt76.wcid[idx], NULL);
+
+	dev->mt76.vif_mask &= ~BIT_ULL(mconf->mt76.idx);
+	mvif->phy->omac_mask &= ~BIT_ULL(mconf->mt76.omac_idx);
+
+	spin_lock_bh(&dev->mt76.sta_poll_lock);
+	if (!list_empty(&mlink->wcid.poll_list))
+		list_del_init(&mlink->wcid.poll_list);
+	spin_unlock_bh(&dev->mt76.sta_poll_lock);
+
+	mt76_wcid_cleanup(&dev->mt76, &mlink->wcid);
+
 out:
 	return ret;
 }
@@ -492,32 +696,22 @@ out:
 static void
 mt7925_sniffer_interface_iter(void *priv, u8 *mac, struct ieee80211_vif *vif);
 
-static int
-mt7925_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
+/* Caller holds dev->mt76.mutex; MLO lifecycle work stays in the caller. */
+int mt7925_add_interface_resources(struct ieee80211_hw *hw,
+				    struct ieee80211_vif *vif)
 {
-	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
+	struct mt792x_vif *mvif = (void *)vif->drv_priv;
 	struct mt792x_dev *dev = mt792x_hw_dev(hw);
 	struct mt792x_phy *phy = mt792x_hw_phy(hw);
-	int ret = 0;
-
-	mt792x_mutex_acquire(dev);
+	int ret;
 
 	mvif->phy = phy;
 	mvif->bss_conf.vif = mvif;
 	mvif->sta.vif = mvif;
 	mvif->deflink_id = IEEE80211_LINK_UNSPECIFIED;
-	mvif->mlo_pm_state = MT792x_MLO_LINK_DISASSOC;
-
 	ret = mt7925_mac_link_bss_add(dev, &vif->bss_conf, &mvif->sta.deflink);
-	if (ret < 0) {
-		struct mt76_wcid *wcid = &mvif->sta.deflink.wcid;
-
-		/* mac80211 calls no remove_interface after a failed add */
-		if (rcu_access_pointer(dev->mt76.wcid[wcid->idx]) == wcid)
-			mt7925_mac_link_bss_unwind(dev, &mvif->bss_conf,
-						   &mvif->sta.deflink);
-		goto out;
-	}
+	if (ret < 0)
+		return ret;
 
 	if (vif->type == NL80211_IFTYPE_MONITOR) {
 		dev->monitor_vifs++;
@@ -535,17 +729,19 @@ mt7925_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 		vif->driver_flags |= IEEE80211_VIF_BEACON_FILTER;
 	if (phy->chip_cap & MT792x_CHIP_CAP_RSSI_NOTIFY_EVT_EN)
 		vif->driver_flags |= IEEE80211_VIF_SUPPORTS_CQM_RSSI;
-
 	INIT_WORK(&mvif->csa_work, mt7925_csa_work);
 	timer_setup(&mvif->csa_timer, mt792x_csa_timer, 0);
 
 	if (vif->type == NL80211_IFTYPE_NAN)
 		dev->nan_vif = vif;
 
-out:
-	mt792x_mutex_release(dev);
+	return 0;
+}
 
-	return ret;
+static int
+mt7925_add_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
+{
+	return mt7927_mlo_assoc_add_interface(hw, vif);
 }
 
 static void
@@ -594,33 +790,17 @@ static void mt7925_monitor_rearm(struct mt792x_dev *dev)
 static void
 mt7925_remove_interface(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 {
-	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
 	struct mt792x_dev *dev = mt792x_hw_dev(hw);
-	struct mt792x_bss_conf *mconf;
+
+	mt7927_mlo_assoc_remove_interface(hw, vif);
 
 	mt792x_mutex_acquire(dev);
-
-	if (dev->nan_vif == vif)
-		dev->nan_vif = NULL;
-
-/* compat: the cfg80211 NAN API arrived in kernel 7.2 */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
-	/* A suspend without WoWLAN removes the interface without stop_nan */
-	if (vif->type == NL80211_IFTYPE_NAN)
-		mt7925_nan_dw_wcid_release(dev, vif);
-#endif
-
-	mconf = mt792x_link_conf_to_mconf(&vif->bss_conf);
-	mt792x_mac_link_bss_remove(dev, mconf, &mvif->sta.deflink);
-	mt7925_p2p_bmc_remove(dev, mconf);
-
 	if (vif->type != NL80211_IFTYPE_MONITOR)
 		mt7925_monitor_rearm(dev);
 	else if (!--dev->monitor_vifs)
 		ieee80211_iterate_active_interfaces_mtx(hw,
 							IEEE80211_IFACE_ITER_RESUME_ALL,
 							mt7925_sniffer_interface_iter, dev);
-
 	mt792x_mutex_release(dev);
 }
 
@@ -630,12 +810,23 @@ static void mt7925_roc_iter(void *priv, u8 *mac,
 	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
 	u64 *bss_mask = priv;
 
-	*bss_mask |= BIT_ULL(mvif->bss_conf.mt76.idx);
+	struct mt792x_phy *phy = mvif->phy;
+
+	if (mt7927_mlo_radio_expire(phy, vif))
+		return;
+	if (READ_ONCE(mt76_mlo_diag_trace) || READ_ONCE(mt7925_mlo_ctl_trace))
+		printk(KERN_INFO "ROC_ABORT: site=roc_iter_early token=%u mlo_links=0x%x\n",
+		       phy->roc_token_id, phy->mlo_roc.pending_links);
+	if (mt7925_mlo_roc_abort_guard(phy, mvif, phy->roc_token_id,
+				       mvif->bss_conf.link_id,
+				       mvif->bss_conf.mt76.idx,
+				       "roc_iter_early"))
+		*bss_mask |= BIT_ULL(mvif->bss_conf.mt76.idx);
 }
 
 static void mt7925_roc_abort_all(struct mt792x_phy *phy, u8 token, u8 bss_idx)
 {
-	u64 bss_mask = BIT_ULL(bss_idx);
+	u64 bss_mask = is_mt7927(&phy->dev->mt76) ? 0 : BIT_ULL(bss_idx);
 
 	ieee80211_iterate_active_interfaces_atomic(phy->mt76->hw,
 						   IEEE80211_IFACE_ITER_RESUME_ALL,
@@ -647,6 +838,7 @@ static void mt7925_roc_abort_all(struct mt792x_phy *phy, u8 token, u8 bss_idx)
 		mt7925_mcu_abort_roc(phy, bss_idx, token);
 	}
 }
+
 
 void mt7925_roc_abort_sync(struct mt792x_dev *dev)
 {
@@ -677,6 +869,10 @@ void mt7925_roc_work(struct work_struct *work)
 	if (!test_and_clear_bit(MT76_STATE_ROC, &phy->mt76->state))
 		return;
 
+	if (READ_ONCE(mt76_mlo_diag_trace) || READ_ONCE(mt7925_mlo_ctl_trace))
+		printk(KERN_INFO "ROC_WORK_RUN: site=roc_work token=%u mlo_links=0x%x\n",
+		       phy->roc_token_id, phy->mlo_roc.pending_links);
+
 	/* Before the abort round trip, so that no mgmt_tx joins the dead ROC */
 	ieee80211_remain_on_channel_expired(phy->mt76->hw);
 
@@ -685,7 +881,8 @@ void mt7925_roc_work(struct work_struct *work)
 	mt792x_mutex_release(phy->dev);
 }
 
-static int mt7925_abort_roc(struct mt792x_phy *phy,
+
+int mt7925_abort_roc(struct mt792x_phy *phy,
 			    struct mt792x_bss_conf *mconf)
 {
 	int err = 0;
@@ -694,9 +891,20 @@ static int mt7925_abort_roc(struct mt792x_phy *phy,
 	cancel_work_sync(&phy->roc_work);
 
 	mt792x_mutex_acquire(phy->dev);
-	if (test_and_clear_bit(MT76_STATE_ROC, &phy->mt76->state))
-		err = mt7925_mcu_abort_roc(phy, mconf->mt76.idx,
-					   phy->roc_token_id);
+	if (test_and_clear_bit(MT76_STATE_ROC, &phy->mt76->state)) {
+		/* A ROC acquired for a secondary MLO link's bss_conf (e.g.
+		 * the JOIN-type ROC mt7925_mgd_prepare_tx() takes on a
+		 * non-primary link's chanctx during multi-link auth/assoc)
+		 * is granted by firmware under a real dbdcband, not the
+		 * "auto" (0xff) that was requested. Releasing it with the
+		 * generic 0xff abort silently fails to clear the firmware
+		 * side reservation, leaking it across later associations --
+		 * same asymmetry mt7925_roc_iter() already works around
+		 * above for the explicit MLO JOIN path.
+		 */
+		err = mt7925_abort_roc_token(phy, mconf,
+					     phy->roc_token_id, false);
+	}
 	mt792x_mutex_release(phy->dev);
 
 	return err;
@@ -707,7 +915,8 @@ static void mt7925_roc_stale_reclaim(struct mt792x_phy *phy)
 {
 	u8 token = phy->roc_token_id;
 
-	if (!test_bit(MT76_STATE_ROC, &phy->mt76->state) ||
+	if (is_mt7927(&phy->dev->mt76) ||
+	    !test_bit(MT76_STATE_ROC, &phy->mt76->state) ||
 	    timer_pending(&phy->roc_timer))
 		return;
 
@@ -734,9 +943,13 @@ static int mt7925_set_roc(struct mt792x_phy *phy,
 
 	mt7925_roc_stale_reclaim(phy);
 
-	if (test_and_set_bit(MT76_STATE_ROC, &phy->mt76->state))
-		return -EBUSY;
+	err = mt7927_mlo_radio_begin_offchannel(phy, mconf);
+	if (err)
+		return err;
 
+	if (READ_ONCE(mt76_mlo_diag_trace) || READ_ONCE(mt7925_mlo_ctl_trace))
+		printk(KERN_INFO "ROC_REQ_START: site=set_roc token=%u duration=%d\n",
+		       phy->roc_token_id + 1, duration);
 	token = ++phy->roc_token_id;
 	phy->roc_bss_idx = mconf->mt76.idx;
 	phy->roc_grant = false;
@@ -749,9 +962,12 @@ static int mt7925_set_roc(struct mt792x_phy *phy,
 	}
 
 	if (!wait_event_timeout(phy->roc_wait, phy->roc_grant, 4 * HZ)) {
+		if (READ_ONCE(mt76_mlo_diag_trace) || READ_ONCE(mt7925_mlo_ctl_trace))
+			printk(KERN_INFO "ROC_TIMEOUT: site=set_roc token=%u\n",
+			       phy->roc_token_id);
 		clear_bit(MT76_STATE_ROC, &phy->mt76->state);
 		timer_delete_sync(&phy->roc_timer);
-		mt7925_mcu_abort_roc(phy, mconf->mt76.idx, phy->roc_token_id);
+		mt7925_abort_roc_token(phy, mconf, phy->roc_token_id, false);
 		err = -ETIMEDOUT;
 	}
 
@@ -759,37 +975,6 @@ out:
 	return err;
 }
 
-static int mt7925_set_mlo_roc(struct mt792x_phy *phy,
-			      struct mt792x_bss_conf *mconf,
-			      u16 sel_links)
-{
-	int err;
-	u8 token;
-
-	if (WARN_ON_ONCE(test_and_set_bit(MT76_STATE_ROC, &phy->mt76->state)))
-		return -EBUSY;
-
-	token = ++phy->roc_token_id;
-	phy->roc_bss_idx = mconf->mt76.idx;
-	phy->roc_grant = false;
-	phy->roc_notify = false;
-
-	err = mt7925_mcu_set_mlo_roc(phy, mconf, sel_links, 5, token);
-	if (err < 0) {
-		clear_bit(MT76_STATE_ROC, &phy->mt76->state);
-		goto out;
-	}
-
-	if (!wait_event_timeout(phy->roc_wait, phy->roc_grant, 4 * HZ)) {
-		clear_bit(MT76_STATE_ROC, &phy->mt76->state);
-		timer_delete_sync(&phy->roc_timer);
-		mt7925_mcu_abort_roc(phy, mconf->mt76.idx, phy->roc_token_id);
-		err = -ETIMEDOUT;
-	}
-
-out:
-	return err;
-}
 
 static int mt7925_remain_on_channel(struct ieee80211_hw *hw,
 				    struct ieee80211_vif *vif,
@@ -818,7 +1003,7 @@ static int mt7925_cancel_remain_on_channel(struct ieee80211_hw *hw,
 	return mt7925_abort_roc(phy, &mvif->bss_conf);
 }
 
-static int mt7925_set_link_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+int mt7925_set_link_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 			       struct ieee80211_vif *vif, struct ieee80211_sta *sta,
 			       struct ieee80211_key_conf *key, int link_id,
 			       struct mt792x_link_sta *mlink)
@@ -870,12 +1055,39 @@ static int mt7925_set_link_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 					link_sta, true);
 	}
 
+	if (READ_ONCE(mt76_mlo_diag_trace) || READ_ONCE(mt7925_mlo_ctl_trace))
+		printk(KERN_INFO
+		      "MLO_KEY_KEYIDX_TRACE: entry cmd=%d link_id=%d keyidx=%d cipher=0x%x mlink=%p wcid=%p wcid_idx=%u hw_key_idx_before=%d hw_key_idx2_before=%d field=%s deflink=%p deflink_id=%d msta=%p msta_link_ptr=%p valid_links=0x%x\n",
+		      cmd, link_id, idx, key->cipher, mlink, wcid, wcid->idx,
+		      wcid->hw_key_idx, wcid->hw_key_idx2,
+		      wcid_keyidx == &wcid->hw_key_idx ? "hw_key_idx" : "hw_key_idx2",
+		      &msta->deflink, msta->deflink_id, msta,
+		      rcu_dereference_protected(msta->link[link_id],
+			lockdep_is_held(&dev->mt76.mutex)),
+		      msta->valid_links);
+	if (READ_ONCE(mt76_mlo_diag_trace) || READ_ONCE(mt7925_mlo_ctl_trace))
+		printk(KERN_INFO
+		      "MLO_KEY_KEYIDX_TRACE: sta_ptr=%p (%s) mvif=%p mvif_sta_addr=%p\n",
+		      sta, sta ? "PAIRWISE/real-sta" : "GROUP/mvif-sta",
+		      mvif, &mvif->sta);
+
 	if (cmd == SET_KEY)
 		*wcid_keyidx = idx;
 	else if (idx == *wcid_keyidx)
 		*wcid_keyidx = -1;
-	else
+	else {
+		if (READ_ONCE(mt76_mlo_diag_trace) || READ_ONCE(mt7925_mlo_ctl_trace))
+			printk(KERN_INFO
+			      "MLO_KEY_KEYIDX_TRACE: early goto-out (idx=%d != cur=%d), field unchanged\n",
+			      idx, *wcid_keyidx);
 		goto out;
+	}
+
+	if (READ_ONCE(mt76_mlo_diag_trace) || READ_ONCE(mt7925_mlo_ctl_trace))
+		printk(KERN_INFO
+		      "MLO_KEY_KEYIDX_TRACE: assigned wcid_idx=%u field=%s value_after=%d\n",
+		      wcid->idx, wcid_keyidx == &wcid->hw_key_idx ? "hw_key_idx" : "hw_key_idx2",
+		      *wcid_keyidx);
 
 	if (!sta)
 		mt76_wcid_key_setup(&dev->mt76, wcid,
@@ -883,9 +1095,19 @@ static int mt7925_set_link_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	else if (cmd == SET_KEY)
 		mt76_wcid_key_link_setup(wcid, key);
 
+	if (READ_ONCE(mt76_mlo_diag_trace) || READ_ONCE(mt7925_mlo_ctl_trace))
+		printk(KERN_INFO
+		      "MLO_KEY_KEYIDX_TRACE: after wcid_key_setup wcid_idx=%u hw_key_idx=%d hw_key_idx2=%d rx_check_pn=%d\n",
+		      wcid->idx, wcid->hw_key_idx, wcid->hw_key_idx2, wcid->rx_check_pn);
+
 	err = mt7925_mcu_add_key(&dev->mt76, vif, &mlink->bip,
 				 key, MCU_UNI_CMD(STA_REC_UPDATE),
 				 &mlink->wcid, cmd, msta);
+
+	if (READ_ONCE(mt76_mlo_diag_trace) || READ_ONCE(mt7925_mlo_ctl_trace))
+		printk(KERN_INFO
+		      "MLO_KEY_KEYIDX_TRACE: mcu_add_key ret=%d wcid_idx=%u hw_key_idx=%d hw_key_idx2=%d\n",
+		      err, wcid->idx, wcid->hw_key_idx, wcid->hw_key_idx2);
 
 	/* The BMC index can go to a station later, so always remove the key */
 	if (!sta && mconf->bmc_valid && (!err || cmd == DISABLE_KEY)) {
@@ -917,14 +1139,14 @@ out:
 	return err;
 }
 
-static int mt7925_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
-			  struct ieee80211_vif *vif, struct ieee80211_sta *sta,
-			  struct ieee80211_key_conf *key)
+static int
+mt7925_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+		struct ieee80211_vif *vif, struct ieee80211_sta *sta,
+		struct ieee80211_key_conf *key)
 {
 	struct mt792x_dev *dev = mt792x_hw_dev(hw);
-	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
-	struct mt792x_sta *msta = sta ? (struct mt792x_sta *)sta->drv_priv :
-				  &mvif->sta;
+	struct mt792x_vif *mvif = (void *)vif->drv_priv;
+	struct mt792x_sta *msta = sta ? (void *)sta->drv_priv : &mvif->sta;
 	struct mt792x_link_sta *mlink;
 	int err = 0;
 
@@ -964,45 +1186,32 @@ static int mt7925_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	if (key->keyidx > 5 && vif->type != NL80211_IFTYPE_NAN)
 		return -EOPNOTSUPP;
 
-	/* The hardware does not support per-STA RX GTK, fallback
-	 * to software mode for these.
-	 */
+	/* Ordinary key capability checks remain on the generic callback path. */
 	if ((vif->type == NL80211_IFTYPE_ADHOC ||
 	     vif->type == NL80211_IFTYPE_MESH_POINT) &&
 	    (key->cipher == WLAN_CIPHER_SUITE_TKIP ||
 	     key->cipher == WLAN_CIPHER_SUITE_CCMP) &&
 	    !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
 		return -EOPNOTSUPP;
+	if (ieee80211_vif_is_mld(vif))
+		return mt7927_mlo_assoc_set_key(hw, cmd, vif, sta, key);
 
+	mt7925_mlo_completion_changed(vif);
 	mt792x_mutex_acquire(dev);
-
-	/* the links of a station share one RX PN state, seeded before the
-	 * key reaches any of them
-	 */
 	if (sta && cmd == SET_KEY)
 		mt76_wcid_key_setup(&dev->mt76, &msta->deflink.wcid, key);
 
-	if (ieee80211_vif_is_mld(vif)) {
-		unsigned int link_id;
-		unsigned long add;
-
-		add = key->link_id != -1 ? BIT(key->link_id) : msta->valid_links;
-
-		for_each_set_bit(link_id, &add, IEEE80211_MLD_MAX_NUM_LINKS) {
-			mlink = mt792x_sta_to_link(msta, link_id);
-			err = mt7925_set_link_key(hw, cmd, vif, sta, key, link_id,
-						  mlink);
-			if (err < 0)
-				break;
-		}
-	} else {
-		mlink = mt792x_sta_to_link(msta, vif->bss_conf.link_id);
-		err = mt7925_set_link_key(hw, cmd, vif, sta, key,
-					  vif->bss_conf.link_id, mlink);
-	}
-
+	if (READ_ONCE(mt76_mlo_diag_trace) || READ_ONCE(mt7925_mlo_ctl_trace))
+		printk(KERN_INFO
+		       "MLO_KEY_INSTALL: cmd=%d cipher=0x%x key_link_id=%d\n",
+		       cmd, key->cipher, key->link_id);
+	if (cmd == SET_KEY)
+		mt76_mlo_bssinfo_deferred_send();
+	mlink = mt792x_sta_to_link(msta, vif->bss_conf.link_id);
+	err = mt7925_set_link_key(hw, cmd, vif, sta, key,
+				  vif->bss_conf.link_id, mlink);
 	mt792x_mutex_release(dev);
-
+	mt7925_mlo_completion_note_error(vif, err);
 	return err;
 }
 
@@ -1277,675 +1486,10 @@ mt7925_get_rates_table(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	return mvif->basic_rates_idx;
 }
 
-/* compat: the cfg80211 NAN API arrived in kernel 7.2 */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
-static void mt7925_nan_sta_wcids_init(struct mt792x_sta *msta);
-#endif
 
-static bool
-mt7925_sta_link_idx_kept(struct mt792x_sta *msta, struct mt792x_link_sta *mlink)
-{
-	return mlink == &msta->deflink && msta->deflink_idx_kept;
-}
 
-static int mt7925_mac_link_sta_add(struct mt76_dev *mdev,
-				   struct ieee80211_vif *vif,
-				   struct ieee80211_link_sta *link_sta,
-				   struct mt792x_link_sta *mlink)
-{
-	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
-	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
-	struct ieee80211_bss_conf *link_conf;
-	struct mt792x_bss_conf *mconf;
-	u8 link_id = link_sta->link_id;
-	bool wcid_published = false;
-	bool is_secondary_link_sta;
-	struct mt792x_sta *msta;
-	struct mt76_wcid *wcid;
-	bool pm_woken = false;
-	int ret, idx;
 
-	msta = (struct mt792x_sta *)link_sta->sta->drv_priv;
 
-	if (WARN_ON_ONCE(!mlink))
-		return -EINVAL;
-
-	if (mt7925_sta_link_idx_kept(msta, mlink))
-		idx = mlink->wcid.idx;
-	else
-		idx = mt76_wcid_alloc(dev->mt76.wcid_mask, MT792x_WTBL_STA - 1);
-	if (idx < 0)
-		return -ENOSPC;
-
-	mconf = mt792x_vif_to_link(mvif, link_id);
-	mt76_wcid_init(&mlink->wcid, 0);
-	mlink->wcid.sta = 1;
-	mlink->wcid.idx = idx;
-	mlink->wcid.tx_info |= MT_WCID_TX_INFO_SET;
-	mlink->last_txs = jiffies;
-	mlink->wcid.link_id = link_sta->link_id;
-	mlink->wcid.link_valid = !!link_sta->sta->valid_links;
-	mlink->sta = msta;
-
-	if (link_sta->sta->tdls)
-		set_bit(MT_WCID_FLAG_TDLS_PEER, &mlink->wcid.flags);
-
-	wcid = &mlink->wcid;
-	ewma_signal_init(&wcid->rssi);
-	rcu_assign_pointer(dev->mt76.wcid[wcid->idx], wcid);
-	wcid_published = true;
-	ewma_avg_signal_init(&mlink->avg_ack_signal);
-	memset(mlink->airtime_ac, 0,
-	       sizeof(msta->deflink.airtime_ac));
-
-	ret = mt76_connac_pm_wake(&dev->mphy, &dev->pm);
-	if (ret)
-		goto out_wcid;
-	pm_woken = true;
-
-	mt7925_mac_wtbl_update(dev, idx,
-			       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
-
-	link_conf = mt792x_vif_to_bss_conf(vif, link_id);
-	is_secondary_link_sta = ieee80211_vif_is_mld(vif) &&
-				msta->deflink_id != IEEE80211_LINK_UNSPECIFIED;
-
-/* compat: the cfg80211 NAN API arrived in kernel 7.2 */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
-	/* NAN_DATA (NDI) peers skip association - fill link_sta caps
-	 * from sband and push BSS_INFO with correct phymode + RLM.
-	 */
-	if (vif->type == NL80211_IFTYPE_NAN_DATA) {
-		struct ieee80211_chanctx_conf *nan_ctx;
-
-		nan_ctx = mt7925_nan_seed_link_sta(dev, link_sta);
-		mconf->mt76.ctx = nan_ctx;
-
-		ret = mt7925_mcu_add_bss_info(&dev->phy, nan_ctx,
-					      link_conf, link_sta, true);
-		if (ret)
-			goto out_pm;
-	}
-#endif
-
-	/* should update bss info before STA add */
-	if (vif->type == NL80211_IFTYPE_STATION && !link_sta->sta->tdls) {
-		struct mt792x_link_sta *mlink_bc;
-
-		mlink_bc = mt792x_sta_to_link(&mvif->sta, mconf->link_id);
-		ret = mt7925_mcu_add_bss_info_sta(&dev->phy, mconf->mt76.ctx,
-						  link_conf, link_sta,
-						  mconf->mt76.bmc_wcid ?: mlink_bc->wcid.idx,
-						  mlink->wcid.idx,
-						  is_secondary_link_sta);
-		if (ret)
-			goto out_pm;
-	}
-
-	if (!is_secondary_link_sta) {
-		ret = mt7925_mcu_sta_update(dev, link_sta, vif,
-					    mlink, true,
-					    MT76_STA_INFO_STATE_NONE, NULL);
-		if (ret)
-			goto out_pm;
-	} else {
-		struct ieee80211_link_sta *pri_link_sta;
-		struct mt792x_link_sta *pri_mlink;
-
-		pri_link_sta = mt792x_sta_to_link_sta(vif, link_sta->sta,
-						      msta->deflink_id);
-		pri_mlink = mt792x_sta_to_link(msta, msta->deflink_id);
-		if (WARN_ON_ONCE(!pri_link_sta || !pri_mlink)) {
-			ret = -EINVAL;
-			goto out_pm;
-		}
-
-		ret = mt7925_mcu_sta_update(dev, pri_link_sta, vif,
-					    pri_mlink, true,
-					    MT76_STA_INFO_STATE_ASSOC, mlink);
-		if (ret)
-			goto out_pm;
-
-		ret = mt7925_mcu_sta_update(dev, link_sta, vif,
-					    mlink, true,
-					    MT76_STA_INFO_STATE_ASSOC, mlink);
-		if (ret)
-			goto out_pm;
-	}
-
-/* compat: the cfg80211 NAN API arrived in kernel 7.2 */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
-	if (vif->type == NL80211_IFTYPE_NAN || vif->type == NL80211_IFTYPE_NAN_DATA)
-		mt7925_nan_sta_wcids_init(msta);
-#endif
-
-	mt76_connac_power_save_sched(&dev->mphy, &dev->pm);
-
-	return 0;
-
-out_pm:
-	if (pm_woken)
-		mt76_connac_power_save_sched(&dev->mphy, &dev->pm);
-out_wcid:
-	if (wcid_published) {
-		u16 idx = wcid->idx;
-
-		rcu_assign_pointer(dev->mt76.wcid[idx], NULL);
-		mt76_wcid_cleanup(mdev, wcid);
-		if (!mt7925_sta_link_idx_kept(msta, mlink))
-			mt76_wcid_mask_clear(mdev->wcid_mask, wcid->idx);
-	}
-	return ret;
-}
-
-/*
- * Host-only unwind for sta_add_links() failures.
- *
- * If add_links fail due to MCU/firmware timeouts; calling the full remove
- * path would send more firmware commands and may hang again. So only rollback
- * host-published state here (msta->link/valid_links, dev->mt76.wcid[idx]) and
- * free mlink objects (RCU-safe). Firmware state is left for reset/recovery.
- */
-static void
-mt7925_mac_sta_unwind_links_host(struct mt792x_dev *dev,
-				 struct ieee80211_sta *sta,
-				 unsigned long links)
-{
-	struct mt792x_sta *msta = (struct mt792x_sta *)sta->drv_priv;
-	unsigned int link_id;
-
-	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS) {
-		struct mt792x_link_sta *mlink;
-		u16 idx;
-
-		mlink = rcu_replace_pointer(msta->link[link_id], NULL,
-					    lockdep_is_held(&dev->mt76.mutex));
-		if (!mlink)
-			continue;
-
-		msta->valid_links &= ~BIT(link_id);
-		if (msta->deflink_id == link_id)
-			msta->deflink_id = IEEE80211_LINK_UNSPECIFIED;
-
-		idx = mlink->wcid.idx;
-		rcu_assign_pointer(dev->mt76.wcid[idx], NULL);
-		mt76_wcid_cleanup(&dev->mt76, &mlink->wcid);
-		if (!mt7925_sta_link_idx_kept(msta, mlink))
-			mt76_wcid_mask_clear(dev->mt76.wcid_mask, idx);
-
-		if (mlink != &msta->deflink)
-			kfree_rcu(mlink, rcu_head);
-	}
-}
-
-static int
-mt7925_mac_sta_add_links(struct mt792x_dev *dev, struct ieee80211_vif *vif,
-			 struct ieee80211_sta *sta, unsigned long new_links)
-{
-	struct mt792x_sta *msta = (struct mt792x_sta *)sta->drv_priv;
-	unsigned long added_links = 0;
-	unsigned int link_id;
-	int err = 0;
-
-	for_each_set_bit(link_id, &new_links, IEEE80211_MLD_MAX_NUM_LINKS) {
-		struct ieee80211_link_sta *link_sta;
-		struct mt792x_link_sta *mlink;
-		bool is_deflink = false;
-
-		if (msta->deflink_id == IEEE80211_LINK_UNSPECIFIED) {
-			mlink = &msta->deflink;
-			is_deflink = true;
-		} else {
-			mlink = kzalloc(sizeof(*mlink), GFP_KERNEL);
-			if (!mlink) {
-				err = -ENOMEM;
-				break;
-			}
-		}
-
-		mlink->sta = msta;
-		mlink->wcid.def_wcid = &msta->deflink.wcid;
-
-		link_sta = mt792x_sta_to_link_sta(vif, sta, link_id);
-		err = mt7925_mac_link_sta_add(&dev->mt76, vif, link_sta, mlink);
-		if (err) {
-			if (!is_deflink)
-				kfree_rcu(mlink, rcu_head);
-			break;
-		}
-
-		if (is_deflink) {
-			msta->deflink_id = link_id;
-			mt76_sta_txq_wcid_set(sta, mlink->wcid.idx);
-		}
-
-		rcu_assign_pointer(msta->link[link_id], mlink);
-		msta->valid_links |= BIT(link_id);
-
-		added_links |= BIT(link_id);
-	}
-
-	if (err && added_links)
-		mt7925_mac_sta_unwind_links_host(dev, sta, added_links);
-
-	return err;
-}
-
-int mt7925_mac_sta_add(struct mt76_dev *mdev, struct ieee80211_vif *vif,
-		       struct ieee80211_sta *sta)
-{
-	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
-	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
-	struct mt792x_sta *msta = (struct mt792x_sta *)sta->drv_priv;
-	int err;
-
-	msta->vif = mvif;
-
-	if (vif->type == NL80211_IFTYPE_STATION)
-		mvif->wep_sta = msta;
-
-	msta->deflink_idx_kept = false;
-
-	if (ieee80211_vif_is_mld(vif)) {
-		msta->deflink_id = IEEE80211_LINK_UNSPECIFIED;
-		msta->seclink_id = IEEE80211_LINK_UNSPECIFIED;
-
-		err = mt7925_mac_sta_add_links(dev, vif, sta, sta->valid_links);
-	} else {
-		err = mt7925_mac_link_sta_add(mdev, vif, &sta->deflink,
-					      &msta->deflink);
-	}
-
-	return err;
-}
-EXPORT_SYMBOL_GPL(mt7925_mac_sta_add);
-
-static void
-mt7925_mac_set_links(struct mt76_dev *mdev, struct ieee80211_vif *vif)
-{
-	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
-	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
-	struct ieee80211_bss_conf *link_conf =
-		mt792x_vif_to_bss_conf(vif, mvif->deflink_id);
-	struct cfg80211_chan_def *chandef = &link_conf->chanreq.oper;
-	enum nl80211_band band = chandef->chan->band, secondary_band;
-
-	u16 sel_links = mt76_select_links(vif, 2);
-	u8 secondary_link_id = __ffs(~BIT(mvif->deflink_id) & sel_links);
-
-	if (!ieee80211_vif_is_mld(vif) || hweight16(sel_links) < 2)
-		return;
-
-	link_conf = mt792x_vif_to_bss_conf(vif, secondary_link_id);
-	secondary_band = link_conf->chanreq.oper.chan->band;
-
-	if (band == NL80211_BAND_2GHZ ||
-	    (band == NL80211_BAND_5GHZ && secondary_band == NL80211_BAND_6GHZ)) {
-		mt7925_abort_roc(mvif->phy, &mvif->bss_conf);
-
-		mt792x_mutex_acquire(dev);
-
-		mt7925_set_mlo_roc(mvif->phy, &mvif->bss_conf, sel_links);
-
-		mt792x_mutex_release(dev);
-	}
-
-	ieee80211_set_active_links_async(vif, sel_links);
-}
-
-static void mt7925_mac_link_sta_assoc(struct mt76_dev *mdev,
-				      struct ieee80211_vif *vif,
-				      struct ieee80211_link_sta *link_sta)
-{
-	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
-	struct ieee80211_bss_conf *link_conf;
-	struct mt792x_link_sta *mlink;
-	struct mt792x_sta *msta;
-
-	mt792x_mutex_acquire(dev);
-
-	msta = (struct mt792x_sta *)link_sta->sta->drv_priv;
-	mlink = mt792x_sta_to_link(msta, link_sta->link_id);
-
-	if (ieee80211_vif_is_mld(vif)) {
-		link_conf = mt792x_vif_to_bss_conf(vif, msta->deflink_id);
-	} else {
-		link_conf = mt792x_vif_to_bss_conf(vif, vif->bss_conf.link_id);
-	}
-
-	if (vif->type == NL80211_IFTYPE_STATION && !link_sta->sta->tdls) {
-		struct mt792x_bss_conf *mconf;
-
-		mconf = mt792x_link_conf_to_mconf(link_conf);
-		mt7925_mcu_add_bss_info(&dev->phy, mconf->mt76.ctx,
-					link_conf, link_sta, true);
-	}
-
-	ewma_avg_signal_init(&mlink->avg_ack_signal);
-
-	mt7925_mac_wtbl_update(dev, mlink->wcid.idx,
-			       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
-	memset(mlink->airtime_ac, 0, sizeof(mlink->airtime_ac));
-
-	mt7925_mcu_sta_update(dev, link_sta, vif, mlink, true,
-			      MT76_STA_INFO_STATE_ASSOC, NULL);
-
-	mt792x_mutex_release(dev);
-}
-
-int mt7925_mac_sta_event(struct mt76_dev *mdev, struct ieee80211_vif *vif,
-			 struct ieee80211_sta *sta, enum mt76_sta_event ev)
-{
-/* compat: only the NAN path below uses dev, and that is 7.2 and up */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
-	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
-#endif
-	struct ieee80211_link_sta *link_sta = &sta->deflink;
-	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
-
-	if (mvif->roc_join_held && !sta->tdls &&
-	    (ev == MT76_STA_EVENT_AUTHORIZE || ev == MT76_STA_EVENT_DISASSOC)) {
-		mvif->roc_join_held = false;
-		mt7925_abort_roc(mvif->phy, &mvif->bss_conf);
-	}
-
-	switch (ev) {
-	case MT76_STA_EVENT_ASSOC:
-		if (ieee80211_vif_is_mld(vif)) {
-			struct mt792x_sta *msta =
-				(struct mt792x_sta *)sta->drv_priv;
-
-			link_sta = mt792x_sta_to_link_sta(vif, sta,
-							  msta->deflink_id);
-			if (vif->type == NL80211_IFTYPE_STATION)
-				mt7925_mac_set_links(mdev, vif);
-		}
-
-		mt7925_mac_link_sta_assoc(mdev, vif, link_sta);
-		break;
-	case MT76_STA_EVENT_AUTHORIZE:
-/* compat: the cfg80211 NAN API arrived in kernel 7.2 */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
-		if (vif->type == NL80211_IFTYPE_NAN_DATA) {
-			int ret;
-
-			mt792x_mutex_acquire(dev);
-			ret = mt792x_nan_map_sta_rec(mdev, vif, sta);
-			mt792x_mutex_release(dev);
-
-			return ret;
-		}
-#endif
-		break;
-	default:
-		break;
-	}
-
-	return 0;
-}
-EXPORT_SYMBOL_GPL(mt7925_mac_sta_event);
-
-/* compat: the cfg80211 NAN API arrived in kernel 7.2 */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
-/* Mark per-peer NAN group key WTBLs as unallocated at station add time.
- * Pairs with mt7925_nan_peer_wcids_free() at station remove time.
- */
-static void mt7925_nan_sta_wcids_init(struct mt792x_sta *msta)
-{
-	msta->nan_rx_gtk_wcid.idx = MT792x_WCID_IDX_UNSET;
-	msta->nan_rx_igtk_wcid.idx = MT792x_WCID_IDX_UNSET;
-}
-
-/* Free a lazily-allocated per-peer NAN group key WTBL and reset its sentinel. */
-static void mt7925_nan_wcid_free(struct mt76_dev *mdev, struct mt76_wcid *wcid)
-{
-	u16 idx = wcid->idx;
-
-	rcu_assign_pointer(mdev->wcid[idx], NULL);
-	mt76_wcid_cleanup(mdev, wcid);
-	mt76_wcid_mask_clear(mdev->wcid_mask, idx);
-	wcid->idx = MT792x_WCID_IDX_UNSET;
-}
-
-/* Release any lazily-allocated per-peer NAN group key WTBLs for a departing
- * station.  Called from mt7925_mac_link_sta_remove() after the primary WTBL
- * is already freed, so the NAN-specific cleanup is clearly separated from the
- * generic STA teardown path.
- */
-static void mt7925_nan_peer_wcids_free(struct mt76_dev *mdev,
-				       struct ieee80211_vif *vif,
-				       struct ieee80211_sta *sta)
-{
-	struct mt792x_sta *msta = (struct mt792x_sta *)sta->drv_priv;
-
-	if (vif->type == NL80211_IFTYPE_NAN_DATA &&
-	    msta->nan_rx_gtk_wcid.idx != MT792x_WCID_IDX_UNSET)
-		mt7925_nan_wcid_free(mdev, &msta->nan_rx_gtk_wcid);
-
-	if (msta->nan_rx_igtk_wcid.idx != MT792x_WCID_IDX_UNSET)
-		mt7925_nan_wcid_free(mdev, &msta->nan_rx_igtk_wcid);
-}
-#endif
-
-static void mt7925_mac_link_sta_remove(struct mt76_dev *mdev,
-				       struct ieee80211_vif *vif,
-				       struct ieee80211_link_sta *link_sta,
-				       struct mt792x_link_sta *mlink)
-{
-	struct mt792x_sta *msta = (struct mt792x_sta *)link_sta->sta->drv_priv;
-	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
-	struct mt76_wcid *wcid = &mlink->wcid;
-	struct ieee80211_bss_conf *link_conf;
-	u8 link_id = link_sta->link_id;
-	u16 idx = wcid->idx;
-
-	mt7925_roc_abort_sync(dev);
-
-	mt76_connac_free_pending_tx_skbs(&dev->pm, wcid);
-	mt76_connac_pm_wake(&dev->mphy, &dev->pm);
-
-	mt7925_mcu_sta_update(dev, link_sta, vif, mlink, false,
-			      MT76_STA_INFO_STATE_NONE, NULL);
-	mt7925_mac_wtbl_update(dev, mlink->wcid.idx,
-			       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
-
-	link_conf = mt792x_vif_to_bss_conf(vif, link_id);
-
-	if (vif->type == NL80211_IFTYPE_STATION && !link_sta->sta->tdls) {
-		struct mt792x_bss_conf *mconf;
-
-		mconf = mt792x_link_conf_to_mconf(link_conf);
-
-		if (ieee80211_vif_is_mld(vif))
-			mt792x_mac_link_bss_remove(dev, mconf, mlink);
-		else
-			mt7925_mcu_add_bss_info(&dev->phy, mconf->mt76.ctx, link_conf,
-						link_sta, false);
-	}
-
-	spin_lock_bh(&mdev->sta_poll_lock);
-	if (!list_empty(&mlink->wcid.poll_list))
-		list_del_init(&mlink->wcid.poll_list);
-	spin_unlock_bh(&mdev->sta_poll_lock);
-
-	rcu_assign_pointer(dev->mt76.wcid[idx], NULL);
-	mt76_wcid_cleanup(mdev, wcid);
-	/* __mt76_sta_remove() frees the index of the embedded wcid */
-	if (mlink == &msta->deflink)
-		msta->deflink_idx_kept = true;
-	else
-		mt76_wcid_mask_clear(mdev->wcid_mask, idx);
-
-/* compat: the cfg80211 NAN API arrived in kernel 7.2 */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
-	if (vif->type == NL80211_IFTYPE_NAN || vif->type == NL80211_IFTYPE_NAN_DATA)
-		mt7925_nan_peer_wcids_free(mdev, vif, link_sta->sta);
-#endif
-
-	mt76_connac_power_save_sched(&dev->mphy, &dev->pm);
-}
-
-static void
-mt7925_mac_sta_deflink_move(struct ieee80211_sta *sta, unsigned long links)
-{
-	struct mt792x_sta *msta = (struct mt792x_sta *)sta->drv_priv;
-	struct mt792x_link_sta *mlink;
-	unsigned int link_id;
-
-	/* prefer the secondary of the firmware's MLD record, so that the TXDs
-	 * keep naming a link of its pair until a link add sends a new record
-	 */
-	if (links & BIT(msta->seclink_id))
-		link_id = msta->seclink_id;
-	else
-		link_id = __ffs(links);
-
-	mlink = mt792x_sta_to_link(msta, link_id);
-	msta->deflink_id = link_id;
-	mt76_sta_txq_wcid_set(sta, mlink->wcid.idx);
-}
-
-static int
-mt7925_mac_sta_remove_links(struct mt792x_dev *dev, struct ieee80211_vif *vif,
-			    struct ieee80211_sta *sta, unsigned long old_links)
-{
-	struct mt792x_sta *msta = (struct mt792x_sta *)sta->drv_priv;
-	unsigned long links = msta->valid_links & ~old_links;
-	struct mt76_dev *mdev = &dev->mt76;
-	unsigned int link_id;
-
-	/* clean up bss before starec */
-	for_each_set_bit(link_id, &old_links, IEEE80211_MLD_MAX_NUM_LINKS) {
-		struct ieee80211_link_sta *link_sta;
-		struct ieee80211_bss_conf *link_conf;
-		struct mt792x_bss_conf *mconf;
-		struct mt792x_link_sta *mlink;
-
-		/* AP, NAN, and NAN_DATA BSSes host multiple peer STAs; removing
-		 * one peer must not deactivate the shared BSS. For NAN, doing
-		 * so would kill the sync BSS and the firmware would drop all
-		 * subsequent host-originated NAN management frames. For
-		 * NAN_DATA, it would tear down all other NDPs sharing the same
-		 * NDI.
-		 */
-/* compat: NL80211_IFTYPE_NAN_DATA added to nl80211 in kernel 7.1 */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 1, 0)
-		if (vif->type == NL80211_IFTYPE_AP ||
-		    vif->type == NL80211_IFTYPE_NAN ||
-		    vif->type == NL80211_IFTYPE_NAN_DATA)
-#else
-		if (vif->type == NL80211_IFTYPE_AP ||
-		    vif->type == NL80211_IFTYPE_NAN)
-#endif
-			break;
-
-		if (vif->type == NL80211_IFTYPE_STATION && sta->tdls)
-			continue;
-
-		link_sta = mt792x_sta_to_link_sta(vif, sta, link_id);
-		if (!link_sta)
-			continue;
-
-		mlink = mt792x_sta_to_link(msta, link_id);
-		if (!mlink)
-			continue;
-
-		link_conf = mt792x_vif_to_bss_conf(vif, link_id);
-		if (!link_conf)
-			continue;
-
-		mconf = mt792x_link_conf_to_mconf(link_conf);
-
-		mt7925_mcu_add_bss_info(&dev->phy, mconf->mt76.ctx, link_conf,
-					link_sta, false);
-	}
-
-	if (links && (old_links & BIT(msta->deflink_id)))
-		mt7925_mac_sta_deflink_move(sta, links);
-
-	for_each_set_bit(link_id, &old_links, IEEE80211_MLD_MAX_NUM_LINKS) {
-		struct ieee80211_link_sta *link_sta;
-		struct mt792x_link_sta *mlink;
-
-		link_sta = mt792x_sta_to_link_sta(vif, sta, link_id);
-		if (!link_sta)
-			continue;
-
-		mlink = rcu_replace_pointer(msta->link[link_id], NULL,
-					    lockdep_is_held(&mdev->mutex));
-		if (!mlink)
-			continue;
-
-		msta->valid_links &= ~BIT(link_id);
-		mlink->sta = NULL;
-
-		mt7925_mac_link_sta_remove(&dev->mt76, vif, link_sta, mlink);
-
-		if (mlink != &msta->deflink)
-			kfree_rcu(mlink, rcu_head);
-
-		if (msta->deflink_id == link_id)
-			msta->deflink_id = IEEE80211_LINK_UNSPECIFIED;
-	}
-
-	return 0;
-}
-
-void mt7925_mac_sta_remove(struct mt76_dev *mdev, struct ieee80211_vif *vif,
-			   struct ieee80211_sta *sta)
-{
-	struct mt792x_dev *dev = container_of(mdev, struct mt792x_dev, mt76);
-	struct mt792x_sta *msta = (struct mt792x_sta *)sta->drv_priv;
-	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
-
-/* compat: the cfg80211 NAN API arrived in kernel 7.2 */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
-	/* Release NAN peer record before tearing down the STA. */
-	if (vif->type == NL80211_IFTYPE_NAN ||
-	    vif->type == NL80211_IFTYPE_NAN_DATA) {
-		int ret = mt792x_nan_set_peer_rec(mdev, sta);
-
-		if (ret)
-			dev_err(mdev->dev,
-				"NAN: failed to deactivate peer record: %d\n",
-				ret);
-	}
-
-	/* Release NDP context ID for NAN_DATA sta. */
-	if (vif->type == NL80211_IFTYPE_NAN_DATA) {
-		struct ieee80211_sta *nmi_sta;
-
-		rcu_read_lock();
-		nmi_sta = rcu_dereference(sta->nmi);
-		if (nmi_sta) {
-			struct mt792x_sta *nmi_msta =
-				(struct mt792x_sta *)nmi_sta->drv_priv;
-
-			if (msta->nan_sched.ndp_ctx_assigned) {
-				clear_bit(msta->nan_sched.ndp_ctx_id,
-					  &nmi_msta->nan_sched.ndp_ctx_bitmap);
-				msta->nan_sched.ndp_ctx_assigned = false;
-			}
-		}
-		rcu_read_unlock();
-	}
-#endif
-
-	if (ieee80211_vif_is_mld(vif))
-		mt7925_mac_sta_remove_links(dev, vif, sta, msta->valid_links);
-	else
-		mt7925_mac_link_sta_remove(mdev, vif, &sta->deflink,
-					   &msta->deflink);
-
-	if (vif->type == NL80211_IFTYPE_STATION) {
-		mvif->wep_sta = NULL;
-		mvif->roc_join_held = false;
-		ewma_rssi_init(&mvif->bss_conf.rssi);
-	}
-
-	mvif->mlo_pm_state = MT792x_MLO_LINK_DISASSOC;
-}
-EXPORT_SYMBOL_GPL(mt7925_mac_sta_remove);
 
 /* compat: radio_idx added to ieee80211_ops in kernel 6.17 */
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 17, 0)
@@ -1968,95 +1512,9 @@ static int
 mt7925_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		    struct ieee80211_ampdu_params *params)
 {
-	enum ieee80211_ampdu_mlme_action action = params->action;
-	struct mt792x_dev *dev = mt792x_hw_dev(hw);
-	struct ieee80211_sta *sta = params->sta;
-	struct ieee80211_txq *txq = sta->txq[params->tid];
-	struct mt792x_sta *msta = (struct mt792x_sta *)sta->drv_priv;
-	u16 tid = params->tid;
-	u16 ssn = params->ssn;
-	struct mt76_txq *mtxq;
-	int ret = 0;
-
-	if (!txq)
-		return -EINVAL;
-
-	mtxq = (struct mt76_txq *)txq->drv_priv;
-
-	mt792x_mutex_acquire(dev);
-	switch (action) {
-	case IEEE80211_AMPDU_RX_START:
-		mt76_rx_aggr_start(&dev->mt76, &msta->deflink.wcid, tid, ssn,
-				   params->buf_size);
-		mt7925_mcu_uni_rx_ba(dev, params, vif, true);
-		break;
-	case IEEE80211_AMPDU_RX_STOP:
-		mt76_rx_aggr_stop(&dev->mt76, &msta->deflink.wcid, tid);
-		mt7925_mcu_uni_rx_ba(dev, params, vif, false);
-		break;
-	case IEEE80211_AMPDU_TX_OPERATIONAL:
-		mtxq->aggr = true;
-		mtxq->send_bar = false;
-		mt7925_mcu_uni_tx_ba(dev, params, vif, true);
-		break;
-	case IEEE80211_AMPDU_TX_STOP_FLUSH:
-	case IEEE80211_AMPDU_TX_STOP_FLUSH_CONT:
-		mtxq->aggr = false;
-		clear_bit(tid, &msta->deflink.wcid.ampdu_state);
-		mt7925_mcu_uni_tx_ba(dev, params, vif, false);
-		break;
-	case IEEE80211_AMPDU_TX_START:
-		set_bit(tid, &msta->deflink.wcid.ampdu_state);
-		ret = IEEE80211_AMPDU_TX_START_IMMEDIATE;
-		break;
-	case IEEE80211_AMPDU_TX_STOP_CONT:
-		mtxq->aggr = false;
-		clear_bit(tid, &msta->deflink.wcid.ampdu_state);
-		mt7925_mcu_uni_tx_ba(dev, params, vif, false);
-		ieee80211_stop_tx_ba_cb_irqsafe(vif, sta->addr, tid);
-		break;
-	}
-	mt792x_mutex_release(dev);
-
-	return ret;
+	return mt7925_mlo_tx_ampdu_action(hw, vif, params);
 }
 
-static void
-mt7925_mlo_pm_iter(void *priv, u8 *mac, struct ieee80211_vif *vif)
-{
-	struct mt792x_dev *dev = priv;
-	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
-	struct ieee80211_bss_conf *bss_conf;
-	unsigned long valid;
-	int i;
-
-	mt792x_mutex_acquire(dev);
-
-	if (mvif->mlo_pm_state != MT792x_MLO_CHANGED_PS)
-		goto out;
-
-	valid = ieee80211_vif_is_mld(vif) ? mvif->valid_links : BIT(0);
-	for_each_set_bit(i, &valid, IEEE80211_MLD_MAX_NUM_LINKS) {
-		bss_conf = mt792x_vif_to_bss_conf(vif, i);
-		if (!bss_conf)
-			continue;
-
-		mt7925_mcu_uni_bss_ps(dev, bss_conf);
-	}
-out:
-	mt792x_mutex_release(dev);
-}
-
-void mt7925_mlo_pm_work(struct work_struct *work)
-{
-	struct mt792x_dev *dev = container_of(work, struct mt792x_dev,
-					      mlo_pm_work.work);
-	struct ieee80211_hw *hw = mt76_hw(dev);
-
-	ieee80211_iterate_active_interfaces(hw,
-					    IEEE80211_IFACE_ITER_RESUME_ALL,
-					    mt7925_mlo_pm_iter, dev);
-}
 
 void mt7925_scan_work(struct work_struct *work)
 {
@@ -2134,6 +1592,7 @@ mt7925_hw_scan(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	int err;
 
 	mt792x_mutex_acquire(dev);
+	mt7927_mlo_scan_prepare(&dev->phy, vif);
 	err = mt7925_mcu_hw_scan(mphy, vif, req);
 	mt792x_mutex_release(dev);
 
@@ -2228,6 +1687,8 @@ static int mt7925_suspend(struct ieee80211_hw *hw,
 	struct mt792x_dev *dev = mt792x_hw_dev(hw);
 	struct mt792x_phy *phy = mt792x_hw_phy(hw);
 
+	ieee80211_iterate_active_interfaces_mtx(hw, 0,
+					      mt7925_mlo_quiesce_iter, NULL);
 	cancel_delayed_work_sync(&phy->scan_work);
 	cancel_delayed_work_sync(&phy->mt76->mac_work);
 
@@ -2269,6 +1730,8 @@ static int mt7925_resume(struct ieee80211_hw *hw)
 				     MT792x_WATCHDOG_TIME);
 
 	mt792x_mutex_release(dev);
+	ieee80211_iterate_active_interfaces_mtx(hw, 0,
+					      mt7925_mlo_resume_iter, hw);
 
 	return 0;
 }
@@ -2594,9 +2057,18 @@ mt7925_link_change_chanctx(struct ieee80211_vif *vif,
 	if (!mconf || mconf->mt76.ctx != ctx)
 		return;
 
+	if (READ_ONCE(mt76_mlo_diag_trace) || READ_ONCE(mt7925_mlo_ctl_trace))
+		printk(KERN_INFO
+		       "MLO_CHANCTX_TRACE: ctx=%p negotiated_links=0x%x driver_links=0x%x selected_link=%d bss_idx=%d ctx_channel=%u changed=0x%x\n",
+		       ctx, vif->valid_links, mvif->valid_links,
+		       (int)mconf->link_id, (int)mconf->mt76.idx,
+		       ctx->def.chan->hw_value, changed);
+
 	if (vif->type == NL80211_IFTYPE_MONITOR) {
 		mt7925_monitor_arm_sniffer(mvif->phy, vif, ctx);
 	} else {
+		if (ieee80211_vif_is_mld(vif))
+			mt7927_mlo_pairs_invalidate(vif, false);
 		link_conf = mt792x_vif_to_bss_conf(vif, mconf->link_id);
 		if (mt7925_p2p_chanctx_bss_programmed(vif, link_conf))
 			mt7925_mcu_set_chctx(mvif->phy->mt76, &mconf->mt76,
@@ -2621,7 +2093,8 @@ mt7925_change_chanctx_iter(void *priv, u8 *mac, struct ieee80211_vif *vif)
 {
 	struct mt7925_change_chanctx_data *data = priv;
 	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
-	unsigned long valid = mvif->valid_links;
+	unsigned long valid = is_mt7927(&mvif->phy->dev->mt76) ?
+				      vif->valid_links : mvif->valid_links;
 	u8 i;
 
 	if (!ieee80211_vif_is_mld(vif)) {
@@ -2656,7 +2129,8 @@ mt7925_change_chanctx(struct ieee80211_hw *hw,
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
 	for_each_active_interface(vif, hw) {
 		struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
-		unsigned long valid = mvif->valid_links;
+		unsigned long valid = is_mt7927(&mvif->phy->dev->mt76) ?
+				      vif->valid_links : mvif->valid_links;
 		u8 i;
 
 		if (!ieee80211_vif_is_mld(vif)) {
@@ -2686,6 +2160,8 @@ static void mt7925_mgd_prepare_tx(struct ieee80211_hw *hw,
 	u16 duration = info->duration ? info->duration :
 		       jiffies_to_msecs(HZ);
 
+	mt7927_mlo_assoc_restore_addr(hw, vif, info);
+
 	if (info->was_assoc)
 		return;
 
@@ -2693,9 +2169,16 @@ static void mt7925_mgd_prepare_tx(struct ieee80211_hw *hw,
 		duration = MT7925_P2P_GC_JOIN_CH_REQ_INTERVAL_MS;
 
 	mt792x_mutex_acquire(dev);
-	mt7925_set_roc(mvif->phy, &mvif->bss_conf,
-		       mvif->bss_conf.mt76.ctx->def.chan, duration,
-		       MT7925_ROC_REQ_JOIN);
+	/* mvif->bss_conf.mt76.ctx can already be NULL here: deauth/disassoc
+	 * teardown (ieee80211_set_disassoc() -> drv_mgd_prepare_tx()) can
+	 * race with this vif's chanctx already having been unassigned by an
+	 * MLO link-mask transition (mt7925_change_vif_links() teardown of
+	 * the deflink's own bss_conf), so there is nothing to ROC-join for.
+	 */
+	if (mvif->bss_conf.mt76.ctx)
+		mt7925_set_roc(mvif->phy, &mvif->bss_conf,
+			       mvif->bss_conf.mt76.ctx->def.chan, duration,
+			       MT7925_ROC_REQ_JOIN);
 	mt792x_mutex_release(dev);
 }
 
@@ -2724,68 +2207,20 @@ static void mt7925_mgd_complete_tx(struct ieee80211_hw *hw,
 	mt7925_abort_roc(mvif->phy, &mvif->bss_conf);
 }
 
-static void mt7925_vif_cfg_changed(struct ieee80211_hw *hw,
-				   struct ieee80211_vif *vif,
-				   u64 changed)
+static void
+mt7925_vif_cfg_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif, u64 changed)
 {
-	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
-	struct mt792x_dev *dev = mt792x_hw_dev(hw);
-	unsigned long valid = ieee80211_vif_is_mld(vif) ?
-				      mvif->valid_links : BIT(0);
-	struct ieee80211_bss_conf *bss_conf;
-	int i;
+	mt7927_mlo_assoc_vif_cfg_changed(hw, vif, changed);
+	mt792x_regd_own_assoc(hw, vif, changed);
 
-	mt792x_mutex_acquire(dev);
+	if ((changed & BSS_CHANGED_ASSOC) &&
+	    vif->type == NL80211_IFTYPE_STATION) {
+		struct mt792x_dev *dev = mt792x_hw_dev(hw);
 
-	if (changed & BSS_CHANGED_ASSOC) {
-		mt7925_mcu_sta_update(dev, NULL, vif,
-				      &mvif->sta.deflink, true,
-				      MT76_STA_INFO_STATE_ASSOC, NULL);
-		mt7925_mcu_set_beacon_filter(dev, vif, vif->cfg.assoc);
-		if (!vif->cfg.assoc)
-			mt792x_rx_group_pn_forget(vif);
-
-		if (ieee80211_vif_is_mld(vif))
-			mvif->mlo_pm_state = MT792x_MLO_LINK_ASSOC;
-
-		/* PERF_IND is supported on MT7928 only within this family */
-		if (is_mt7928(&dev->mt76))
-			mt792x_perf_ind_update(dev, vif, MT792x_PERF_IND_TIME);
+		mt792x_mutex_acquire(dev);
+		mt7927_mcu_set_6g_rate_txpower(hw->priv);
+		mt792x_mutex_release(dev);
 	}
-
-	if (changed & BSS_CHANGED_ARP_FILTER) {
-		for_each_set_bit(i, &valid, IEEE80211_MLD_MAX_NUM_LINKS) {
-			bss_conf = mt792x_vif_to_bss_conf(vif, i);
-			mt7925_mcu_update_arp_filter(&dev->mt76, bss_conf);
-		}
-	}
-
-	if (changed & BSS_CHANGED_PS) {
-		if (hweight16(mvif->valid_links) < 2) {
-			/* legacy */
-			bss_conf = &vif->bss_conf;
-			mt7925_mcu_uni_bss_ps(dev, bss_conf);
-		} else {
-			if (mvif->mlo_pm_state == MT792x_MLO_LINK_ASSOC) {
-				mvif->mlo_pm_state = MT792x_MLO_CHANGED_PS_PENDING;
-			} else if (mvif->mlo_pm_state == MT792x_MLO_CHANGED_PS) {
-				for_each_set_bit(i, &valid, IEEE80211_MLD_MAX_NUM_LINKS) {
-					bss_conf = mt792x_vif_to_bss_conf(vif, i);
-					mt7925_mcu_uni_bss_ps(dev, bss_conf);
-				}
-			}
-		}
-	}
-
-	mt792x_mutex_release(dev);
-
-/* compat: the cfg80211 NAN API arrived in kernel 7.2 */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 2, 0)
-	if (vif->type == NL80211_IFTYPE_NAN &&
-	    changed & BSS_CHANGED_NAN_LOCAL_SCHED) {
-		mt7925_nan_local_sched_changed(dev, vif);
-	}
-#endif
 }
 
 static void mt7925_link_info_changed(struct ieee80211_hw *hw,
@@ -2832,21 +2267,19 @@ static void mt7925_link_info_changed(struct ieee80211_hw *hw,
 	if (changed & (BSS_CHANGED_QOS | BSS_CHANGED_BEACON_ENABLED))
 		mt7925_mcu_set_tx(dev, info);
 
-	if (mvif->mlo_pm_state == MT792x_MLO_CHANGED_PS_PENDING) {
-		/* Indicate the secondary setup done */
-		mt7925_mcu_uni_bss_bcnft(dev, info, true);
-
-		ieee80211_queue_delayed_work(hw, &dev->mlo_pm_work, 5 * HZ);
-		mvif->mlo_pm_state = MT792x_MLO_CHANGED_PS;
-	}
+	mt7927_mlo_assoc_link_info_changed(hw, vif, info);
 
 	if (changed & BSS_CHANGED_CQM)
 		mt7925_mcu_set_rssimonitor(dev, vif);
 
+	if ((changed & BSS_CHANGED_TPE) && info->chanreq.oper.chan &&
+	    info->chanreq.oper.chan->band == NL80211_BAND_6GHZ)
+		mt7927_mcu_set_6g_rate_txpower(hw->priv);
+
 	mt792x_mutex_release(dev);
 }
 
-static void
+void
 mt7925_vif_link_remove(struct mt792x_dev *dev, struct mt792x_vif *mvif,
 		       unsigned int link_id, struct ieee80211_bss_conf *link_conf,
 		       struct mt792x_bss_conf *mconf,
@@ -2868,132 +2301,10 @@ mt7925_vif_link_remove(struct mt792x_dev *dev, struct mt792x_vif *mvif,
 
 static int
 mt7925_change_vif_links(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
-			u16 old_links, u16 new_links,
-			struct ieee80211_bss_conf *old[IEEE80211_MLD_MAX_NUM_LINKS])
+		u16 old_links, u16 new_links,
+		struct ieee80211_bss_conf *old[IEEE80211_MLD_MAX_NUM_LINKS])
 {
-	struct mt792x_bss_conf *mconfs[IEEE80211_MLD_MAX_NUM_LINKS] = {}, *mconf;
-	struct mt792x_link_sta *mlinks[IEEE80211_MLD_MAX_NUM_LINKS] = {}, *mlink;
-	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
-	unsigned long add = new_links & ~old_links;
-	unsigned long rem = old_links & ~new_links;
-	struct mt792x_dev *dev = mt792x_hw_dev(hw);
-	struct mt792x_phy *phy = mt792x_hw_phy(hw);
-	struct ieee80211_bss_conf *link_conf;
-	unsigned long added = 0;
-	unsigned int link_id;
-	int err;
-
-	if (old_links == new_links)
-		return 0;
-
-	mt792x_mutex_acquire(dev);
-
-	for_each_set_bit(link_id, &rem, IEEE80211_MLD_MAX_NUM_LINKS) {
-		mconf = mt76_dereference(mvif->link_conf[link_id], &dev->mt76);
-		mlink = mt76_dereference(mvif->sta.link[link_id], &dev->mt76);
-
-		if (!mconf || !mlink)
-			continue;
-
-		mt7925_vif_link_remove(dev, mvif, link_id, old[link_id], mconf,
-				       mlink, mconf != &mvif->bss_conf);
-	}
-
-	for_each_set_bit(link_id, &add, IEEE80211_MLD_MAX_NUM_LINKS) {
-		if (!old_links) {
-			mvif->deflink_id = link_id;
-			mconf = &mvif->bss_conf;
-			mlink = &mvif->sta.deflink;
-		} else {
-/* compat: kzalloc_obj() is in mainline from 7.0; 6.12.y and 6.18.y have it only from
- * some point releases on, and some 6.18.y kernels define an older two-argument form
- */
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(7, 0, 0)
-			mconf = kzalloc_obj(*mconf);
-			mlink = kzalloc_obj(*mlink);
-#else
-			mconf = kzalloc(sizeof(*mconf), GFP_KERNEL);
-			mlink = kzalloc(sizeof(*mlink), GFP_KERNEL);
-#endif
-			if (!mconf || !mlink) {
-				kfree(mconf);
-				kfree(mlink);
-				err = -ENOMEM;
-				goto free_unpublished;
-			}
-		}
-
-		mconfs[link_id] = mconf;
-		mlinks[link_id] = mlink;
-		mconf->link_id = link_id;
-		mconf->vif = mvif;
-		mlink->wcid.link_id = link_id;
-		mlink->wcid.link_valid = !!vif->valid_links;
-		mlink->wcid.def_wcid = &mvif->sta.deflink.wcid;
-	}
-
-	if (hweight16(mvif->valid_links) == 0)
-		mt792x_mac_link_bss_remove(dev, &mvif->bss_conf,
-					   &mvif->sta.deflink);
-
-	for_each_set_bit(link_id, &add, IEEE80211_MLD_MAX_NUM_LINKS) {
-		mconf = mconfs[link_id];
-		mlink = mlinks[link_id];
-		link_conf = mt792x_vif_to_bss_conf(vif, link_id);
-
-		rcu_assign_pointer(mvif->link_conf[link_id], mconf);
-		rcu_assign_pointer(mvif->sta.link[link_id], mlink);
-
-		err = mt7925_mac_link_bss_add(dev, link_conf, mlink);
-		if (err < 0)
-			goto free;
-
-		added |= BIT(link_id);
-
-		if (mconf != &mvif->bss_conf &&
-		    vif->type == NL80211_IFTYPE_STATION) {
-			err = mt7925_set_mlo_roc(phy, &mvif->bss_conf,
-						 vif->active_links);
-			if (err < 0)
-				goto free;
-		}
-	}
-
-	mvif->valid_links = new_links;
-
-	/* Restore the legacy BSS after disabling MLO */
-	if (old_links && !new_links) {
-		mt792x_mac_link_bss_remove(dev, &mvif->bss_conf,
-					   &mvif->sta.deflink);
-		err = mt7925_mac_link_bss_add(dev, &vif->bss_conf,
-					      &mvif->sta.deflink);
-		if (err < 0) {
-			mt792x_mutex_release(dev);
-			return err;
-		}
-	}
-
-	mt792x_mutex_release(dev);
-
-	return 0;
-
-free:
-	for_each_set_bit(link_id, &add, IEEE80211_MLD_MAX_NUM_LINKS)
-		mt7925_vif_link_remove(dev, mvif, link_id,
-				       mt792x_vif_to_bss_conf(vif, link_id),
-				       mconfs[link_id], mlinks[link_id],
-				       added & BIT(link_id));
-	goto out;
-
-free_unpublished:
-	for_each_set_bit(link_id, &add, IEEE80211_MLD_MAX_NUM_LINKS) {
-		kfree(mconfs[link_id]);
-		kfree(mlinks[link_id]);
-	}
-out:
-	mt792x_mutex_release(dev);
-
-	return err;
+	return mt7927_mlo_assoc_change_vif_links(hw, vif, old_links, new_links, old);
 }
 
 struct mt7925_key_iter_data {
@@ -3017,7 +2328,7 @@ mt7925_sta_key_iter(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 				      it->mlink);
 }
 
-static void
+void
 mt7925_mac_sta_links_set_keys(struct ieee80211_hw *hw,
 			      struct ieee80211_vif *vif,
 			      struct ieee80211_sta *sta, unsigned long links)
@@ -3043,32 +2354,9 @@ mt7925_mac_sta_links_set_keys(struct ieee80211_hw *hw,
 
 static int
 mt7925_change_sta_links(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
-			struct ieee80211_sta *sta, u16 old_links, u16 new_links)
+		struct ieee80211_sta *sta, u16 old_links, u16 new_links)
 {
-	unsigned long add = new_links & ~old_links;
-	unsigned long rem = old_links & ~new_links;
-	struct mt792x_dev *dev = mt792x_hw_dev(hw);
-	int err = 0;
-
-	if (old_links == new_links)
-		return 0;
-
-	mt792x_mutex_acquire(dev);
-
-	err = mt7925_mac_sta_remove_links(dev, vif, sta, rem);
-	if (err < 0)
-		goto out;
-
-	err = mt7925_mac_sta_add_links(dev, vif, sta, add);
-	if (err < 0)
-		goto out;
-
-	mt7925_mac_sta_links_set_keys(hw, vif, sta, add);
-
-out:
-	mt792x_mutex_release(dev);
-
-	return err;
+	return mt7927_mlo_assoc_change_sta_links(hw, vif, sta, old_links, new_links);
 }
 
 static bool
@@ -3077,120 +2365,26 @@ mt7925_can_activate_links(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 {
 	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
 
-	if (!ieee80211_vif_is_mld(vif) || !vif->cfg.assoc)
+	if (!ieee80211_vif_is_mld(vif) || !vif->cfg.assoc ||
+	    is_mt7927(&mvif->phy->dev->mt76))
 		return true;
 
 	return active_links & BIT(mvif->deflink_id);
 }
 
+
 static int
-mt7927_reconfig_band(struct mt792x_dev *dev, struct ieee80211_vif *vif,
-		     struct ieee80211_bss_conf *link_conf,
-		     struct mt792x_bss_conf *mconf,
-		     u8 band_idx)
+mt7925_assign_vif_chanctx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+		struct ieee80211_bss_conf *link_conf, struct ieee80211_chanctx_conf *ctx)
 {
-	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
-	struct mt792x_link_sta *mlink = &mvif->sta.deflink;
-	int ret;
-
-	ret = mt76_connac_mcu_uni_add_dev(&dev->mphy, link_conf,
-					  &mconf->mt76, &mlink->wcid,
-					  false);
-	if (ret)
-		return ret;
-
-	mconf->mt76.band_idx = band_idx;
-
-	return mt76_connac_mcu_uni_add_dev(&dev->mphy, link_conf,
-					   &mconf->mt76, &mlink->wcid,
-					   true);
+	return mt7927_mlo_assoc_assign_vif_chanctx(hw, vif, link_conf, ctx);
 }
 
-static int mt7925_assign_vif_chanctx(struct ieee80211_hw *hw,
-				     struct ieee80211_vif *vif,
-				     struct ieee80211_bss_conf *link_conf,
-				     struct ieee80211_chanctx_conf *ctx)
+static void
+mt7925_unassign_vif_chanctx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+		struct ieee80211_bss_conf *link_conf, struct ieee80211_chanctx_conf *ctx)
 {
-	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
-	struct mt792x_dev *dev = mt792x_hw_dev(hw);
-	struct ieee80211_bss_conf *pri_link_conf;
-	struct mt792x_bss_conf *mconf;
-	u8 band_idx;
-
-	mt792x_mutex_acquire(dev);
-
-	if (ieee80211_vif_is_mld(vif)) {
-		mconf = mt792x_vif_to_link(mvif, link_conf->link_id);
-		pri_link_conf = mt792x_vif_to_bss_conf(vif, mvif->deflink_id);
-
-		if (vif->type == NL80211_IFTYPE_STATION &&
-		    mconf == &mvif->bss_conf)
-			mt7925_mcu_add_bss_info(&dev->phy, NULL, pri_link_conf,
-						NULL, true);
-	} else {
-		mconf = &mvif->bss_conf;
-
-		if (is_mt7927(&dev->mt76)) {
-			band_idx = mt7927_band_idx(ctx->def.chan->band);
-
-			mt7927_reconfig_band(dev, vif, link_conf, mconf, band_idx);
-			mconf->mt76.band_idx = band_idx;
-			mvif->sta.deflink.wcid.phy_idx = band_idx;
-		}
-	}
-
-	/* A monitor vif gets a fresh chanctx on every channel/band change;
-	 * re-arm the sniffer here so it actually retunes instead of staying
-	 * stuck on the band where monitor was first enabled. Do this before
-	 * mconf->mt76.ctx is pointed at the new ctx below: the helper needs
-	 * to see the still-old ctx (or NULL, on first assignment) to detect
-	 * a cross-band move correctly; it sets mconf->mt76.ctx itself once
-	 * the old-band teardown is done.
-	 */
-	if (vif->type == NL80211_IFTYPE_MONITOR) {
-		mt7925_monitor_arm_sniffer(mvif->phy, vif, ctx);
-	} else {
-		mconf->mt76.ctx = ctx;
-	}
-	mt76_phy_chandef_set(mvif->phy->mt76, &ctx->def);
-	if (vif->type == NL80211_IFTYPE_MONITOR) {
-		mt7925_mcu_set_sniffer(dev, vif, true);
-		mt7925_mcu_config_sniffer(mvif, ctx);
-	}
-	mt792x_mutex_release(dev);
-
-	return 0;
-}
-
-static void mt7925_unassign_vif_chanctx(struct ieee80211_hw *hw,
-					struct ieee80211_vif *vif,
-					struct ieee80211_bss_conf *link_conf,
-					struct ieee80211_chanctx_conf *ctx)
-{
-	struct mt792x_vif *mvif = (struct mt792x_vif *)vif->drv_priv;
-	struct mt792x_dev *dev = mt792x_hw_dev(hw);
-	struct mt792x_bss_conf *mconf;
-
-	mt792x_mutex_acquire(dev);
-
-	if (ieee80211_vif_is_mld(vif)) {
-		mconf = mt792x_vif_to_link(mvif, link_conf->link_id);
-
-		if (vif->type == NL80211_IFTYPE_STATION &&
-		    mconf == &mvif->bss_conf)
-			mt7925_mcu_add_bss_info(&dev->phy, NULL, link_conf,
-						NULL, false);
-	} else {
-		mconf = &mvif->bss_conf;
-	}
-
-	mconf->mt76.ctx = NULL;
-	mt792x_mutex_release(dev);
-
-	if (link_conf->csa_active) {
-		timer_delete_sync(&mvif->csa_timer);
-		cancel_work_sync(&mvif->csa_work);
-	}
+	mt7927_mlo_assoc_unassign_vif_chanctx(hw, vif, link_conf, ctx);
 }
 
 static void mt7925_rfkill_poll(struct ieee80211_hw *hw)
@@ -3327,6 +2521,8 @@ static void mt7925_stop(struct ieee80211_hw *hw, bool suspend)
 {
 	struct mt792x_dev *dev = mt792x_hw_dev(hw);
 
+	ieee80211_iterate_active_interfaces_mtx(hw, 0,
+					      mt7925_mlo_quiesce_iter, NULL);
 	cancel_delayed_work_sync(&dev->mlo_pm_work);
 
 	mt792x_stop(hw, suspend);
@@ -3536,6 +2732,7 @@ const struct ieee80211_ops mt7925_ops = {
 	.can_activate_links = mt7925_can_activate_links,
 	.change_vif_links = mt7925_change_vif_links,
 	.change_sta_links = mt7925_change_sta_links,
+	.can_neg_ttlm = mt7925_mlo_can_neg_ttlm,
 	.rfkill_poll = mt7925_rfkill_poll,
 
 	.switch_vif_chanctx = mt7925_switch_vif_chanctx,

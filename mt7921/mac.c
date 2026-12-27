@@ -722,6 +722,7 @@ void mt7921_mac_reset_work(struct work_struct *work)
 					    mt7921_vif_connect_iter, NULL);
 	mt76_connac_power_save_sched(&dev->mt76.phy, pm);
 
+	mt792x_regd_own_reset(&dev->phy);
 	mt7921_regd_change(&dev->phy, "00");
 }
 
