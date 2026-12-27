@@ -12,11 +12,7 @@ MODULE_PARM_DESC(disable_clc, "disable CLC support");
 
 bool mt7921_regd_clc_supported(struct mt792x_dev *dev)
 {
-	if (mt7921_disable_clc ||
-	    mt76_is_usb(&dev->mt76))
-		return false;
-
-	return true;
+	return !mt7921_disable_clc;
 }
 
 static bool

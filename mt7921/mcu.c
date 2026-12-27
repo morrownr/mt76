@@ -1481,7 +1481,11 @@ int __mt7921_mcu_set_clc(struct mt792x_dev *dev, u8 *alpha2,
 			}
 
 			info = (struct mt7921_clc_info_tlv *)(ret_skb->data + 4);
-			dev->phy.clc_chan_conf = info->chan_conf;
+			/* MT7921AU reported an empty channel mask for all
+			 * countries tried. Keep using the regulatory db for channels.
+			 */
+			if (!mt76_is_usb(&dev->mt76))
+				dev->phy.clc_chan_conf = info->chan_conf;
 			dev_kfree_skb(ret_skb);
 		}
 
